@@ -44,7 +44,7 @@ function hasInvisibleOrControlChar(value: string): boolean {
   return false;
 }
 
-function isHttpUrl(value: unknown): boolean {
+export function isHttpUrl(value: unknown): boolean {
   if (
     typeof value !== 'string' ||
     value.length === 0 ||
