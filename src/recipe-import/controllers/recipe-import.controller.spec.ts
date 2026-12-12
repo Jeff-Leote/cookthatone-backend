@@ -1,9 +1,11 @@
 import { ArgumentsHost } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
+import { ConfirmImportDto } from '../dtos/confirm-import.dto';
 import { ImportPreviewDto } from '../dtos/import-preview.dto';
 import { ImportBusyException } from '../filters/import-busy.exception';
 import { ImportBusyFilter } from '../filters/import-busy.filter';
+import type { RecipeImportConfirmService } from '../services/recipe-import-confirm.service';
 import type { RecipeImportService } from '../services/recipe-import.service';
 import { RecipeImportController } from './recipe-import.controller';
 import type { AuthenticatedRequest } from '../../auth/interfaces/authenticated-request.interface';
@@ -18,6 +20,7 @@ describe('RecipeImportController', () => {
     const service = { preview: jest.fn().mockResolvedValue(result) };
     const controller = new RecipeImportController(
       service as unknown as RecipeImportService,
+      {} as RecipeImportConfirmService,
     );
     const req = { user: { userId: 'user-jeton' } } as AuthenticatedRequest;
 
@@ -34,6 +37,7 @@ describe('RecipeImportController', () => {
     const service = { preview: jest.fn().mockResolvedValue({}) };
     const controller = new RecipeImportController(
       service as unknown as RecipeImportService,
+      {} as RecipeImportConfirmService,
     );
     const req = { user: { userId: 'user-jeton' } } as AuthenticatedRequest;
     const dto = plainToInstance(ImportPreviewDto, {
@@ -47,6 +51,26 @@ describe('RecipeImportController', () => {
       'user-jeton',
       'https://exemple.fr/r',
     ]);
+  });
+});
+
+describe('RecipeImportController.confirm', () => {
+  it('transmet le userId du jeton et le brouillon au service, jamais un userId du corps', async () => {
+    const created = { id: 'recette-1', createdIngredients: [] };
+    const confirmService = { confirm: jest.fn().mockResolvedValue(created) };
+    const controller = new RecipeImportController(
+      {} as RecipeImportService,
+      confirmService as unknown as RecipeImportConfirmService,
+    );
+    const req = { user: { userId: 'user-jeton' } } as AuthenticatedRequest;
+    const dto = plainToInstance(ConfirmImportDto, {
+      title: 'Tarte',
+      userId: 'autre-utilisateur',
+      ingredients: [{ name: 'Farine', quantity: 200, unit: 'G' }],
+    });
+
+    await expect(controller.confirm(req, dto)).resolves.toBe(created);
+    expect(confirmService.confirm).toHaveBeenCalledWith('user-jeton', dto);
   });
 });
 

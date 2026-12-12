@@ -11,4 +11,13 @@ export const IMPORT_MESSAGES = {
   fetchFailed: 'Impossible de récupérer la page à cette adresse',
   noRecipe: 'Cette page ne contient pas de recette exploitable',
   unexpected: "Une erreur est survenue pendant l'import de la recette",
+  confirmConflict:
+    "Un ingrédient de cette recette vient d'être créé par une autre demande : réessaie dans un instant",
+  confirmUnexpected:
+    "Une erreur est survenue pendant l'enregistrement de la recette",
+  duplicateStepOrder:
+    'Deux étapes portent le même numéro : numérote-les sans doublon',
 } as const;
+
+export const totalQuantityMessage = (ingredientName: string) =>
+  `La quantité totale de « ${ingredientName} » n'est pas valide`;

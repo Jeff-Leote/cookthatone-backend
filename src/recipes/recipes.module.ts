@@ -8,5 +8,6 @@ import { RecipesService } from './services/recipes.service';
   imports: [PrismaModule, RedisModule],
   controllers: [RecipesController],
   providers: [RecipesService],
+  exports: [RecipesService],
 })
 export class RecipesModule {}

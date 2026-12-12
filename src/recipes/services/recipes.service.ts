@@ -80,8 +80,27 @@ export class RecipesService {
   }
 
   async create(userId: string, dto: CreateRecipeDto) {
-    await this.assertIngredientUnits(userId, dto.ingredients ?? []);
-    const recipe = await this.prisma.recipe.create({
+    const recipe = await this.createWithTx(this.prisma, userId, dto);
+    await this.redis.deleteByPrefix(cachePrefix(userId));
+    return recipe;
+  }
+
+  // Vide les listes en cache de l'utilisateur : à appeler par un module qui
+  // écrit des recettes dans sa propre transaction, une fois celle-ci validée.
+  invalidateListCache(userId: string) {
+    return this.redis.deleteByPrefix(cachePrefix(userId));
+  }
+
+  // Création sans cache ni transaction propre : l'appelant fournit le client
+  // (un client de transaction pour écrire d'autres tables avec la recette) et
+  // vide le cache une fois la transaction validée.
+  async createWithTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    dto: CreateRecipeDto,
+  ) {
+    await this.assertIngredientUnits(tx, userId, dto.ingredients ?? []);
+    return tx.recipe.create({
       data: {
         userId,
         title: dto.title,
@@ -113,8 +132,6 @@ export class RecipesService {
         steps: { orderBy: { stepOrder: 'asc' } },
       },
     });
-    await this.redis.deleteByPrefix(cachePrefix(userId));
-    return recipe;
   }
 
   async update(userId: string, id: string, dto: UpdateRecipeDto) {
@@ -139,7 +156,7 @@ export class RecipesService {
     dto: RecipeIngredientDto,
   ) {
     await this.ensureOwnedRecipe(userId, recipeId);
-    await this.assertIngredientUnits(userId, [dto]);
+    await this.assertIngredientUnits(this.prisma, userId, [dto]);
 
     try {
       return await this.prisma.recipeIngredient.create({
@@ -179,7 +196,9 @@ export class RecipesService {
     }
 
     const unit = dto.unit ?? line.unit;
-    await this.assertIngredientUnits(userId, [{ ingredientId, unit }]);
+    await this.assertIngredientUnits(this.prisma, userId, [
+      { ingredientId, unit },
+    ]);
 
     return this.prisma.recipeIngredient.update({
       where,
@@ -238,12 +257,13 @@ export class RecipesService {
   // dans une unité compatible avec l'unité (définitive) de l'ingrédient :
   // sinon les quantités de la recette et du stock ne seraient pas comparables.
   private async assertIngredientUnits(
+    client: Prisma.TransactionClient,
     userId: string,
     lines: { ingredientId: string; unit: Unit }[],
   ) {
     if (lines.length === 0) return;
     const ids = [...new Set(lines.map((line) => line.ingredientId))];
-    const ingredients = await this.prisma.ingredient.findMany({
+    const ingredients = await client.ingredient.findMany({
       where: { id: { in: ids }, userId },
     });
     const byId = new Map(

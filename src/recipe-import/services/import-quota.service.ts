@@ -5,6 +5,7 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { withTimeout } from '../../common/with-timeout';
 import { RedisService } from '../../redis/services/redis.service';
 import {
   DAILY_IMPORT_LIMIT,
@@ -43,14 +44,6 @@ export function parisDay(now: Date): { day: string; secondsIntoDay: number } {
       Number(parts.minute) * 60 +
       Number(parts.second),
   };
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('timeout')), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 @Injectable()

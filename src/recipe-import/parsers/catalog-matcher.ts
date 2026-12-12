@@ -27,10 +27,10 @@ export function normalizeIngredientName(name: string): string {
 }
 
 /** Index des ingrédients d'un seul utilisateur : l'appelant ne lui passe jamais ceux d'un autre. */
-export function buildCatalogIndex(
-  ingredients: readonly CatalogIngredient[],
-): Map<string, CatalogIngredient> {
-  const index = new Map<string, CatalogIngredient>();
+export function buildCatalogIndex<T extends CatalogIngredient>(
+  ingredients: readonly T[],
+): Map<string, T> {
+  const index = new Map<string, T>();
   for (const ingredient of ingredients) {
     const key = normalizeIngredientName(ingredient.name);
     // Le premier gagne : le catalogue est trié par nom, le résultat est stable.
@@ -39,9 +39,9 @@ export function buildCatalogIndex(
   return index;
 }
 
-export function findInCatalog(
-  index: ReadonlyMap<string, CatalogIngredient>,
+export function findInCatalog<T extends CatalogIngredient>(
+  index: ReadonlyMap<string, T>,
   name: string,
-): CatalogIngredient | undefined {
+): T | undefined {
   return index.get(normalizeIngredientName(name));
 }

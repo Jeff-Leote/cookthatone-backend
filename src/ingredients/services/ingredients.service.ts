@@ -3,8 +3,14 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, Unit } from '@prisma/client';
+import { Ingredient, Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
+import { capitalizeFirst } from '../../common/capitalize';
+import {
+  buildCatalogIndex,
+  findInCatalog,
+  normalizeIngredientName,
+} from '../../recipe-import/parsers/catalog-matcher';
 import {
   areUnitsCompatible,
   convertQuantity,
@@ -47,6 +53,70 @@ export class IngredientsService {
       }
       throw error;
     }
+  }
+
+  // Rapproche chaque nom du catalogue de l'utilisateur (même règle que l'aperçu
+  // d'import : casse, accents et pluriel simple ignorés) et crée d'un seul
+  // coup ceux qui manquent, avec une majuscule initiale. Tout passe par le
+  // client fourni, pour s'inscrire dans la transaction de l'appelant. Le
+  // résultat suit l'ordre des demandes ; deux noms qui se rapprochent donnent le
+  // même ingrédient, créé une fois. Une violation d'unicité (création
+  // simultanée du même nom) remonte telle quelle : l'appelant décide de relancer.
+  async findOrCreateManyWithTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    requests: { name: string; defaultUnit: Unit }[],
+  ): Promise<{ ingredients: Ingredient[]; created: Ingredient[] }> {
+    const catalog = await tx.ingredient.findMany({
+      where: { userId },
+      orderBy: { name: 'asc' },
+    });
+    const index = buildCatalogIndex(catalog);
+
+    const missing = new Map<string, { name: string; defaultUnit: Unit }>();
+    for (const request of requests) {
+      const key = normalizeIngredientName(request.name);
+      if (!index.has(key) && !missing.has(key)) {
+        missing.set(key, {
+          name: capitalizeFirst(request.name),
+          defaultUnit: request.defaultUnit,
+        });
+      }
+    }
+
+    const created: Ingredient[] = [];
+    if (missing.size > 0) {
+      const rows = await tx.ingredient.createManyAndReturn({
+        data: [...missing.values()].map((item) => ({ userId, ...item })),
+      });
+      const rowByName = new Map(rows.map((row) => [row.name, row]));
+      for (const [key, item] of missing) {
+        const row = rowByName.get(item.name);
+        if (!row) throw new Error('Ingrédient créé introuvable');
+        index.set(key, row);
+        created.push(row);
+      }
+    }
+
+    return {
+      ingredients: requests.map((request) => {
+        const ingredient = findInCatalog(index, request.name);
+        if (!ingredient) throw new Error('Ingrédient rapproché introuvable');
+        return ingredient;
+      }),
+      created,
+    };
+  }
+
+  // Ingrédients de l'utilisateur désignés par leurs identifiants, via le client
+  // de la transaction de l'appelant. Un identifiant inconnu ou d'un autre
+  // utilisateur est simplement absent du résultat.
+  findManyByIdsWithTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    ids: string[],
+  ): Promise<Ingredient[]> {
+    return tx.ingredient.findMany({ where: { id: { in: ids }, userId } });
   }
 
   // L'unité d'un ingrédient est modifiable. Dans la même famille (g et kg),
