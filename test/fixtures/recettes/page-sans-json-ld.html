@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <title>Tarte rustique aux poires - Blog fictif de Basile</title>
+  </head>
+  <body>
+    <main itemscope itemtype="https://schema.org/Recipe">
+      <h1 itemprop="name">Tarte rustique aux poires</h1>
+      <p>
+        Cette page décrit la recette avec des microdonnées et du texte seul.
+      </p>
+      <ul>
+        <li itemprop="recipeIngredient">4 poires</li>
+        <li itemprop="recipeIngredient">1 pâte brisée</li>
+      </ul>
+      <ol>
+        <li itemprop="recipeInstructions">Étaler la pâte.</li>
+        <li itemprop="recipeInstructions">
+          Disposer les poires et cuire 30 minutes.
+        </li>
+      </ol>
+    </main>
+    <script type="application/json">
+      { "@type": "Recipe", "name": "pas du JSON-LD" }
+    </script>
+    <script type="text/javascript">
+      var ignore = { '@type': 'Recipe', name: 'script ordinaire' };
+    </script>
+  </body>
+</html>

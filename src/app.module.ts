@@ -11,6 +11,7 @@ import { CalendarModule } from './calendar/calendar.module';
 import { StockModule } from './stock/stock.module';
 import { ShoppingModule } from './shopping/shopping.module';
 import { SchedulerModule } from './scheduler/scheduler.module';
+import { RecipeImportModule } from './recipe-import/recipe-import.module';
 
 @Module({
   imports: [
@@ -27,6 +28,7 @@ import { SchedulerModule } from './scheduler/scheduler.module';
     StockModule,
     ShoppingModule,
     SchedulerModule,
+    RecipeImportModule,
   ],
   controllers: [AppController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],

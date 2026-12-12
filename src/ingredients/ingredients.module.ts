@@ -7,5 +7,6 @@ import { IngredientsService } from './services/ingredients.service';
   imports: [PrismaModule],
   controllers: [IngredientsController],
   providers: [IngredientsService],
+  exports: [IngredientsService],
 })
 export class IngredientsModule {}
