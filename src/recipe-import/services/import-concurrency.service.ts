@@ -9,10 +9,12 @@ import { MAX_CONCURRENT_IMPORTS } from '../recipe-import.constants';
 @Injectable()
 export class ImportConcurrencyService {
   private active = 0;
+  // Surchargé par un compteur distinct (voir ConfirmConcurrencyService).
+  protected readonly maxActive: number = MAX_CONCURRENT_IMPORTS;
 
   /** Renvoie la fonction de libération, ou `null` quand le plafond est atteint. */
   tryAcquire(): (() => void) | null {
-    if (this.active >= MAX_CONCURRENT_IMPORTS) return null;
+    if (this.active >= this.maxActive) return null;
     this.active++;
     let released = false;
     return () => {

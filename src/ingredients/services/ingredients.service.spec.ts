@@ -364,4 +364,127 @@ describe('IngredientsService', () => {
       ).rejects.toThrow("Renseigne d'abord l'équivalence");
     });
   });
+
+  describe('findOrCreateManyWithTx() (B#88)', () => {
+    const farine = {
+      id: 'ing-farine',
+      userId: 'user-1',
+      name: 'farine',
+      defaultUnit: Unit.G,
+      gramsPerTablespoon: null,
+    };
+    let tx: {
+      ingredient: { findMany: jest.Mock; createManyAndReturn: jest.Mock };
+    };
+    const asClient = () =>
+      tx as unknown as Parameters<typeof service.findOrCreateManyWithTx>[0];
+
+    beforeEach(() => {
+      tx = {
+        ingredient: {
+          findMany: jest.fn().mockResolvedValue([farine]),
+          createManyAndReturn: jest
+            .fn()
+            .mockImplementation(
+              ({ data }: { data: { userId: string; name: string }[] }) =>
+                Promise.resolve(
+                  data.map((item, i) => ({
+                    ...item,
+                    id: `new-${i}`,
+                    gramsPerTablespoon: null,
+                  })),
+                ),
+            ),
+        },
+      };
+    });
+
+    it('réutilise un ingrédient existant malgré la casse, les accents et le pluriel, sans rien créer', async () => {
+      const result = await service.findOrCreateManyWithTx(
+        asClient(),
+        'user-1',
+        [
+          { name: 'Farine', defaultUnit: Unit.G },
+          { name: 'FARINES', defaultUnit: Unit.KG },
+        ],
+      );
+
+      expect(result.ingredients).toEqual([farine, farine]);
+      expect(result.created).toEqual([]);
+      expect(tx.ingredient.createManyAndReturn).not.toHaveBeenCalled();
+    });
+
+    it('crée les noms manquants en une fois, avec majuscule initiale, dans l’ordre des demandes', async () => {
+      const result = await service.findOrCreateManyWithTx(
+        asClient(),
+        'user-1',
+        [
+          { name: 'lait demi-écrémé', defaultUnit: Unit.ML },
+          { name: 'Farine', defaultUnit: Unit.G },
+          { name: 'œufs', defaultUnit: Unit.PIECE },
+        ],
+      );
+
+      expect(tx.ingredient.createManyAndReturn).toHaveBeenCalledTimes(1);
+      expect(tx.ingredient.createManyAndReturn).toHaveBeenCalledWith({
+        data: [
+          { userId: 'user-1', name: 'Lait demi-écrémé', defaultUnit: Unit.ML },
+          { userId: 'user-1', name: 'Œufs', defaultUnit: Unit.PIECE },
+        ],
+      });
+      expect(result.created.map((i) => i.name)).toEqual([
+        'Lait demi-écrémé',
+        'Œufs',
+      ]);
+      expect(result.ingredients.map((i) => i.id)).toEqual([
+        'new-0',
+        'ing-farine',
+        'new-1',
+      ]);
+    });
+
+    it('ne crée qu’un ingrédient pour deux noms qui se rapprochent, avec l’unité de la première ligne', async () => {
+      const result = await service.findOrCreateManyWithTx(
+        asClient(),
+        'user-1',
+        [
+          { name: 'Œuf', defaultUnit: Unit.PIECE },
+          { name: 'oeufs', defaultUnit: Unit.G },
+        ],
+      );
+
+      expect(tx.ingredient.createManyAndReturn).toHaveBeenCalledWith({
+        data: [{ userId: 'user-1', name: 'Œuf', defaultUnit: Unit.PIECE }],
+      });
+      expect(result.created).toHaveLength(1);
+      expect(result.ingredients[0]).toBe(result.ingredients[1]);
+    });
+
+    it('ne lit que le catalogue de l’utilisateur demandé', async () => {
+      await service.findOrCreateManyWithTx(asClient(), 'user-1', [
+        { name: 'Sel', defaultUnit: Unit.G },
+      ]);
+
+      expect(tx.ingredient.findMany).toHaveBeenCalledWith({
+        where: { userId: 'user-1' },
+        orderBy: { name: 'asc' },
+      });
+      expect(prisma.ingredient.findMany).not.toHaveBeenCalled();
+      expect(prisma.ingredient.create).not.toHaveBeenCalled();
+    });
+
+    it('laisse remonter la violation d’unicité (création simultanée) à l’appelant', async () => {
+      const conflict = new Prisma.PrismaClientKnownRequestError('doublon', {
+        code: 'P2002',
+        clientVersion: 'test',
+      });
+      tx.ingredient.createManyAndReturn.mockRejectedValue(conflict);
+
+      await expect(
+        service.findOrCreateManyWithTx(asClient(), 'user-1', [
+          { name: 'Sel', defaultUnit: Unit.G },
+        ]),
+      ).rejects.toBe(conflict);
+    });
+  });
 });

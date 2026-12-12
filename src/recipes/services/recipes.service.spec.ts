@@ -176,6 +176,68 @@ describe('RecipesService', () => {
     expect(redis.deleteByPrefix).toHaveBeenCalledWith('recipes:user-1:');
   });
 
+  describe('createWithTx() (B#88)', () => {
+    const dto = {
+      title: 'Tarte',
+      ingredients: [
+        { ingredientId: 'ingredient-1', quantity: 2, unit: 'PIECE' as const },
+      ],
+    };
+    const tx = () => ({
+      recipe: { create: jest.fn().mockResolvedValue({ id: 'recipe-tx' }) },
+      ingredient: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'ingredient-1',
+            name: 'Oeuf',
+            defaultUnit: Unit.PIECE,
+            gramsPerTablespoon: null,
+          },
+        ]),
+      },
+    });
+
+    it('écrit et contrôle les unités avec le client reçu, sans toucher au cache ni au client principal', async () => {
+      const client = tx();
+
+      const result = await service.createWithTx(
+        client as unknown as Parameters<typeof service.createWithTx>[0],
+        'user-1',
+        dto,
+      );
+
+      expect(result).toEqual({ id: 'recipe-tx' });
+      expect(client.ingredient.findMany).toHaveBeenCalledTimes(1);
+      expect(client.recipe.create).toHaveBeenCalledTimes(1);
+      expect(prisma.ingredient.findMany).not.toHaveBeenCalled();
+      expect(prisma.recipe.create).not.toHaveBeenCalled();
+      expect(redis.deleteByPrefix).not.toHaveBeenCalled();
+    });
+
+    it('refuse un ingrédient d’un autre utilisateur (404) avant toute écriture', async () => {
+      const client = tx();
+      client.ingredient.findMany.mockResolvedValue([]);
+
+      await expect(
+        service.createWithTx(
+          client as unknown as Parameters<typeof service.createWithTx>[0],
+          'user-1',
+          dto,
+        ),
+      ).rejects.toThrow(NotFoundException);
+      expect(client.ingredient.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['ingredient-1'] }, userId: 'user-1' },
+      });
+      expect(client.recipe.create).not.toHaveBeenCalled();
+    });
+
+    it('invalidateListCache() vide les listes de l’utilisateur', async () => {
+      await service.invalidateListCache('user-1');
+
+      expect(redis.deleteByPrefix).toHaveBeenCalledWith('recipes:user-1:');
+    });
+  });
+
   describe('sourceUrl', () => {
     const sourceUrl = 'https://exemple.fr/recette?a=1&b=2';
 
