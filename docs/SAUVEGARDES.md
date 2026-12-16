@@ -1,6 +1,6 @@
 # Sauvegardes et restauration de la base Supabase
 
-Ticket B#90. Ce document décrit comment sauvegarder la base de production (Supabase) et comment la restaurer. Il a été **testé en local** (voir la section « Test réalisé ») ; l'export depuis le vrai Supabase **n'a pas été testé** : il demande la chaîne de connexion de Jeff.
+Ticket B#90. Ce document décrit comment sauvegarder la base de production (Supabase) et comment la restaurer. Il a été **testé en local** (2026-11-24), puis **de bout en bout sur la vraie base de production** (2026-12-16) : export avec le Session pooler de Supabase, puis restauration dans une base jetable (voir la section 5).
 
 ## 1. Situation
 
@@ -13,7 +13,7 @@ Ticket B#90. Ce document décrit comment sauvegarder la base de production (Supa
 Obligatoire :
 
 - **avant tout déploiement contenant une migration destructive** (suppression ou renommage de colonne ou de table, changement de type) ;
-- **avant tout rattrapage de données** (`UPDATE` ou `DELETE` en production, par exemple B#83 et B#79), et la restauration doit avoir été éprouvée avant (c'est l'objet du test ci-dessous).
+- **avant tout rattrapage de données** (`UPDATE` ou `DELETE` en production, par exemple B#83 et B#79), et la restauration doit avoir été éprouvée avant (c'est l'objet de la section 3, éprouvée une première fois sur la production le 2026-12-16).
 
 Recommandé :
 
@@ -31,13 +31,13 @@ Recommandé :
 
 La chaîne de connexion de la base est **un secret** : elle ne s'écrit dans aucun fichier, aucun journal, aucun ticket. Elle passe par une variable d'environnement du shell, saisie à la main, qui disparaît à la fermeture du terminal.
 
-Où la trouver : tableau de bord Supabase, projet CookthatOne, bouton **Connect**.
+Où la trouver : tableau de bord Supabase, projet CookthatOne, bouton **Connect**, puis l'onglet **« Direct » (« Connection string »)**. Ne pas prendre l'onglet « ORM » : il donne la chaîne de Prisma, avec des paramètres de fin qui font échouer `pg_dump` (voir plus bas). Choisir le type **URI**.
 
-- **Connexion directe** : commencer par elle. Le bouton Connect indique ce que chaque mode exige du réseau (IPv4 ou IPv6) : **à lire à ce moment-là, non testé ici**.
-- **Session pooler** : à essayer si la connexion directe échoue (par exemple faute d'IPv6, **à confirmer**).
+- **Session pooler** : **testé, fonctionne** (export réussi le 2026-12-16 depuis le poste de Jeff). C'est la méthode recommandée ici.
+- **Connexion directe** : non testée. Le bouton Connect indique ce qu'elle exige du réseau (IPv4 ou IPv6) : à lire à ce moment-là.
 - **Transaction pooler** : par prudence, l'éviter pour `pg_dump` et `pg_restore`, qui ouvrent des connexions de longue durée. **Non vérifié.**
 
-Hôte, port et utilisateur sont ceux affichés par le bouton Connect pour le mode choisi : ne rien deviner.
+Hôte, port et utilisateur sont ceux affichés par le bouton Connect pour le mode choisi : ne rien deviner. Le texte `[YOUR-PASSWORD]` de la chaîne se remplace par le mot de passe de la base.
 
 Deux pièges vérifiés :
 
@@ -54,7 +54,7 @@ Vérifier la version du serveur : tableau de bord Supabase, **SQL Editor**, puis
 SELECT version();
 ```
 
-Prendre l'image `postgres:<version majeure>-alpine` correspondante (`postgres:17-alpine` si le serveur est en 17.x, etc.). Les exemples ci-dessous utilisent `17` : **à remplacer par la version relevée**. Le test a été fait avec les versions 16 et 17 seulement.
+Prendre l'image `postgres:<version majeure>-alpine` correspondante (`postgres:17-alpine` si le serveur est en 17.x, etc.). Les exemples ci-dessous utilisent `17` : **à remplacer par la version relevée**. Les tests locaux ont été faits avec les versions 16 et 17. Le test sur la production a utilisé l'image `postgres:17.6` : le client 17 s'est connecté, donc le serveur Supabase est en version 17 ou plus ancienne (le numéro exact n'a pas été relevé).
 
 Vérifier aussi, dans le même éditeur SQL, où est installée l'extension utilisée par la contrainte d'exclusion :
 
@@ -67,8 +67,10 @@ Le résultat attendu est le schéma `public` (c'est le cas en local). S'il s'agi
 ### Commande (PowerShell)
 
 ```powershell
-# Saisie de la chaîne de connexion (non écrite dans l'historique du terminal, mais visible à l'écran pendant la saisie)
-$env:SUPABASE_DB_URL = Read-Host "Chaîne de connexion Supabase"
+# Saisie MASQUÉE de la chaîne de connexion : rien ne s'affiche pendant la saisie.
+# Ne pas utiliser un simple Read-Host sans -AsSecureString : il affiche la saisie en clair à l'écran.
+$saisie = Read-Host "Chaîne de connexion Supabase" -AsSecureString
+$env:SUPABASE_DB_URL = [System.Net.NetworkCredential]::new('', $saisie).Password
 
 $dest = 'C:\Sauvegardes\cookthatone'
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -89,7 +91,18 @@ Variante Git Bash : la même commande sur une seule ligne, avec `MSYS_NO_PATHCON
 
 Contrôle immédiat : le fichier existe et n'est pas vide (`Get-ChildItem $dest`), et `docker run --rm -v "${dest}:/backup" postgres:17-alpine pg_restore -l /backup/<fichier>` liste bien les 12 tables (les 11 tables de l'application et `_prisma_migrations`).
 
-À la fin, effacer la variable : `Remove-Item Env:SUPABASE_DB_URL`.
+À la fin, effacer les variables (`Remove-Item Env:SUPABASE_DB_URL` et `Remove-Variable saisie`), puis fermer le terminal.
+
+### Si la chaîne de connexion a été exposée
+
+Une chaîne de connexion affichée à l'écran, collée dans un message, une capture ou un journal doit être considérée comme compromise. Dans l'ordre :
+
+1. **Réinitialiser le mot de passe de la base** dans le tableau de bord Supabase (section Database, puis Settings). Le nouveau mot de passe ne s'affiche qu'une fois : le copier tout de suite.
+2. **Mettre à jour la variable de connexion du service Render** avec le nouveau mot de passe, puis redéployer. Tant que ce n'est pas fait, l'API ne peut plus se connecter à la base.
+3. **Vérifier** : `GET /health` répond, et une connexion à l'application réussit (elle passe par la base).
+4. Fermer le terminal qui a affiché la chaîne.
+
+Le fichier d'export déjà produit n'est pas affecté par ce changement.
 
 ### Chemins sous Windows
 
@@ -98,9 +111,9 @@ Contrôle immédiat : le fichier existe et n'est pas vide (`Get-ChildItem $dest`
 
 ## 3. Restauration vers une base jetable (test de restauration)
 
-À faire **avant tout rattrapage de données** et après le premier export réel, puis de temps en temps : une sauvegarde jamais restaurée n'est pas une sauvegarde.
+À faire **avant tout rattrapage de données** avec un export frais, puis de temps en temps : une sauvegarde jamais restaurée n'est pas une sauvegarde. Un premier test réel a été fait le 2026-12-16 (section 5.1).
 
-La version du serveur cible (et de `pg_restore`) doit être **supérieure ou égale** à celle du `pg_dump` qui a produit le fichier (voir « Test réalisé » : un dump produit par `pg_dump` 17 ne se restaure pas avec `pg_restore` 16). Le plus simple : même image `postgres:<majeure>-alpine` partout.
+La version du serveur cible (et de `pg_restore`) doit être **supérieure ou égale** à celle du `pg_dump` qui a produit le fichier (voir la section 5.2 : un dump produit par `pg_dump` 17 ne se restaure pas avec `pg_restore` 16). Le plus simple : même image `postgres:<majeure>-alpine` partout.
 
 ### 3.1 Créer la base jetable
 
@@ -199,9 +212,26 @@ La variante `--clean --if-exists` a été testée en local contre une base jetab
 
 **Storage** : non concerné, l'application ne l'utilise pas. Il n'y a rien d'autre à restaurer côté Supabase (pas de schéma `auth`, pas de fonctions, pas de rôles personnalisés).
 
-## 5. Test réalisé
+## 5. Tests réalisés
 
-Date : 2026-11-24. Machine : Windows 11, Docker Desktop.
+### 5.1 Test sur la production (2026-12-16)
+
+Machine : Windows 11, Docker Desktop, PowerShell 5.1.
+
+- **Source** : la base Supabase de production (plan gratuit), atteinte par le **Session pooler**.
+- **Export** : `pg_dump` 17.6 (image `postgres:17.6`), format custom, `--schema=public --extension=btree_gist --no-owner --no-privileges`. Succès : fichier d'environ 66 Ko, 85 objets, **12 tables avec données** (les 11 tables de l'application et `_prisma_migrations`).
+- **Restauration** : `pg_restore` 17.6 vers un conteneur jetable `postgres:17.6`, avec la liste filtrée et `--exit-on-error`. Code de sortie **0**, aucune erreur.
+- **Contrôles sur la base restaurée** :
+  - 12 tables, 24 index, 29 contraintes dont 1 contrainte d'exclusion GiST, extension `btree_gist` présente : même structure que la base locale de développement ;
+  - 11 migrations Prisma, **toutes terminées**, aucune en échec ; la dernière est `20261124100000_add_recipe_source_url`, ce qui confirme que les migrations déployées sur Render se sont bien appliquées en production ;
+  - la colonne `recipes.source_url` existe.
+- **Nettoyage** : conteneur jetable supprimé ; le fichier d'export est conservé hors du dépôt.
+
+Non comparé : les comptes de lignes de la base restaurée n'ont pas été confrontés à ceux de Supabase (la production continue de recevoir des écritures, et la comparaison demande la chaîne de connexion en plus). La restauration sans erreur, la structure et les migrations conformes valident l'archive ; le contrôle des comptes reste à faire quand la base est au repos, avant un rattrapage.
+
+### 5.2 Test local (2026-11-24)
+
+Machine : Windows 11, Docker Desktop.
 
 - **Source** : base de développement locale (`postgres:16-alpine`, serveur 16.11), utilisée en lecture seule par `pg_dump`. Elle tient lieu de stand-in du serveur Supabase : **ce n'est pas Supabase**.
 - **Cibles jetables** : conteneurs `postgres:16-alpine` (16.11, port 5440) et `postgres:17-alpine` (17.12, port 5441), supprimés en fin de test.
@@ -248,15 +278,17 @@ Chaîne complète exécutée en PowerShell 5.1 (export, liste filtrée, restaura
 
 ## 6. Limites et ce qui n'est pas testé
 
-**Non testé contre Supabase, à valider par Jeff au premier export** :
+**Ce qui est validé** (test du 2026-12-16, section 5.1) : l'export depuis la vraie base de production par le Session pooler, avec les droits du rôle de connexion, et la restauration de ce fichier dans une base jetable, avec une structure et des migrations conformes.
 
-- l'export lui-même depuis le vrai Supabase (connexion directe ou Session pooler, droits du rôle de connexion, version du serveur) ;
-- les exigences réseau de chaque mode de connexion (IPv4 ou IPv6) et l'usage du Transaction pooler avec `pg_dump` et `pg_restore` ;
-- le comportement si `btree_gist` est installée dans un autre schéma que `public` (par exemple `extensions`) : la ligne `CREATE EXTENSION` du dump pourrait demander que ce schéma existe dans la base cible, à créer au préalable (`CREATE SCHEMA extensions;`) ; la définition de l'index pourrait aussi y faire référence ;
-- la restauration `--clean --if-exists` directement dans la base Supabase de production ;
-- les versions de serveur autres que 16 et 17.
+**Pas encore testé** :
 
-Après le premier export réel, Jeff relève la version du serveur, le schéma de l'extension et les comptes de lignes, puis rejoue la section 3 ; le résultat remplace ou complète ce paragraphe.
+- la **connexion directe** (le Session pooler suffit pour la procédure) et l'usage du Transaction pooler avec `pg_dump` et `pg_restore` ;
+- la **comparaison des comptes de lignes** entre Supabase et la base restaurée, à faire sur une base au repos ;
+- la restauration `--clean --if-exists` **directement dans la base Supabase de production** (testée seulement en local, contre une base jetable abîmée) ;
+- le **numéro exact** de la version du serveur Supabase (le client 17.6 s'y est connecté : il est en 17 ou plus ancien) ;
+- le comportement d'un nouvel export après un changement de version majeure de Postgres côté Supabase.
+
+À chaque rattrapage de données, rejouer la section 2 (export frais) et la section 3 (restauration jetable) **avant** d'exécuter quoi que ce soit en production, et simuler d'abord le rattrapage sur la base jetable restaurée.
 
 **Limites de la procédure** :
 
