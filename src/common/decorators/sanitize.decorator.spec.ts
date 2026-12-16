@@ -152,5 +152,14 @@ describe('Sanitize', () => {
       }
       expect(echecs.slice(0, 5)).toEqual([]);
     });
+
+    // Un balisage qui se reforme plus de PASSES_MAX fois : seul le repli final
+    // (« < » et « > » restants remplacés par des espaces) garantit un résultat sûr.
+    it('neutralise un balisage qui se reforme au-delà du nombre maximal de passes', () => {
+      const entree = '<'.repeat(12) + '<b>' + 'b>'.repeat(12) + 'x';
+      const r = sanitizeText(entree);
+      expect(r).not.toMatch(DEBUT_DE_BALISE);
+      expect(sanitizeText(r)).toBe(r);
+    });
   });
 });
