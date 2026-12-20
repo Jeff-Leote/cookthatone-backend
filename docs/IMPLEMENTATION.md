@@ -44,7 +44,7 @@ Ordre conseillé à l'intérieur d'un jalon : de haut en bas.
 
 | Ticket | Prio | Sujet | Dépend de |
 | --- | --- | --- | --- |
-| B#82 | P2 | Décorateur de majuscule initiale ; unicité insensible à la casse (migration **après** B#83) | B#83 pour l'index |
+| B#82 | P2 | Décorateur de majuscule initiale ; unicité insensible à la casse (migration `20261220230000_ingredient_unique_lower_name`, index unique `(user_id, lower(name))`, posée **après** B#83 exécuté en production le 2026-12-20) | B#83 pour l'index |
 | B#83 | P2 | Rattrapage des données existantes (simulation, fusion des doublons de casse) | plan validé, sauvegarde (B#90) |
 | F#47 | P2 | Saisie et affichage avec majuscule | B#82 |
 
