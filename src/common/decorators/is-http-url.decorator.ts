@@ -1,6 +1,7 @@
 import { applyDecorators } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import { registerDecorator, type ValidationOptions } from 'class-validator';
+import { isInvisibleOrControl } from '../invisible-chars';
 
 export const HTTP_URL_MAX_LENGTH = 2048;
 
@@ -21,21 +22,6 @@ const HTTP_PREFIX = /^https?:\/\/[^/?#]/i;
 const FORBIDDEN_CHARS = /[\s\\<>"]/;
 // Identifiants (« user:pass@ ») dans la partie autorité, avant le premier « / », « ? » ou « # ».
 const CREDENTIALS = /^https?:\/\/[^/?#]*@/i;
-
-// Caractères de contrôle (C0, DEL, C1), espaces de largeur nulle et contrôles de
-// direction du texte : invisibles ou trompeurs à l'affichage. Testés par code
-// plutôt que par expression régulière (la règle no-control-regex l'interdit).
-function isInvisibleOrControl(code: number): boolean {
-  return (
-    code <= 0x1f ||
-    (code >= 0x7f && code <= 0x9f) ||
-    (code >= 0x200b && code <= 0x200d) ||
-    (code >= 0x202a && code <= 0x202e) ||
-    code === 0x2060 ||
-    (code >= 0x2066 && code <= 0x2069) ||
-    code === 0xfeff
-  );
-}
 
 function hasInvisibleOrControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {

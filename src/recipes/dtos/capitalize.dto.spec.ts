@@ -46,6 +46,8 @@ describe('Majuscule initiale des titres et des noms (B#82)', () => {
       );
       expect(errors[0].constraints).toEqual({
         isString: 'Le titre doit être une chaîne de caractères',
+        // Une valeur qui n'est pas une chaîne n'a pas de longueur valide.
+        maxLength: 'Le titre ne peut pas dépasser 200 caractères',
       });
     });
   });

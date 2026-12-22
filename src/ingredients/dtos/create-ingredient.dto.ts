@@ -6,16 +6,21 @@ import {
   IsPositive,
   IsString,
   Max,
+  MaxLength,
 } from 'class-validator';
 import { Unit } from '@prisma/client';
 import { Capitalize } from '../../common/decorators/capitalize.decorator';
 import { Sanitize } from '../../common/decorators/sanitize.decorator';
+import { MAX_INGREDIENT_NAME_LENGTH } from '../../common/limits';
 
 export class CreateIngredientDto {
   @Sanitize()
   @Capitalize()
   @IsString({ message: 'Le nom doit être une chaîne de caractères' })
   @IsNotEmpty({ message: 'Le nom est requis' })
+  @MaxLength(MAX_INGREDIENT_NAME_LENGTH, {
+    message: `Le nom ne peut pas dépasser ${MAX_INGREDIENT_NAME_LENGTH} caractères`,
+  })
   name: string;
 
   @IsEnum(Unit, { message: "L'unité par défaut n'est pas valide" })

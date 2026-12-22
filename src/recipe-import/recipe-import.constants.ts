@@ -15,8 +15,12 @@ export const MAX_STEPS = 100;
 /** Plafond d'une quantité, ligne seule ou total après fusion de lignes. */
 export const MAX_QUANTITY = 1_000_000;
 
-export const MAX_TITLE_LENGTH = 200;
-export const MAX_DESCRIPTION_LENGTH = 2000;
-export const MAX_STEP_LENGTH = 2000;
-export const MAX_INGREDIENT_NAME_LENGTH = 120;
+// Les bornes de titre, de description, d'étape et de nom d'ingrédient sont
+// partagées avec la saisie manuelle : elles vivent dans `common/limits`.
+export {
+  MAX_DESCRIPTION_LENGTH,
+  MAX_INGREDIENT_NAME_LENGTH,
+  MAX_STEP_LENGTH,
+  MAX_TITLE_LENGTH,
+} from '../common/limits';
 export const MAX_INGREDIENT_RAW_LENGTH = 300;

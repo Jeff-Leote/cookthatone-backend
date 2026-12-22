@@ -7,6 +7,7 @@ import {
   IsOptional,
   IsPositive,
   IsString,
+  MaxLength,
   Min,
   ValidateIf,
   ValidateNested,
@@ -18,6 +19,7 @@ import {
 } from '../../common/decorators/is-http-url.decorator';
 import { Capitalize } from '../../common/decorators/capitalize.decorator';
 import { Sanitize } from '../../common/decorators/sanitize.decorator';
+import { MAX_DESCRIPTION_LENGTH, MAX_TITLE_LENGTH } from '../../common/limits';
 import { RecipeIngredientDto } from './recipe-ingredient.dto';
 import { RecipeStepDto } from './recipe-step.dto';
 
@@ -26,11 +28,17 @@ export class CreateRecipeDto {
   @Capitalize()
   @IsString({ message: 'Le titre doit être une chaîne de caractères' })
   @IsNotEmpty({ message: 'Le titre est requis' })
+  @MaxLength(MAX_TITLE_LENGTH, {
+    message: `Le titre ne peut pas dépasser ${MAX_TITLE_LENGTH} caractères`,
+  })
   title: string;
 
   @IsOptional()
   @Sanitize()
   @IsString({ message: 'La description doit être une chaîne de caractères' })
+  @MaxLength(MAX_DESCRIPTION_LENGTH, {
+    message: `La description ne peut pas dépasser ${MAX_DESCRIPTION_LENGTH} caractères`,
+  })
   description?: string;
 
   @IsOptional()

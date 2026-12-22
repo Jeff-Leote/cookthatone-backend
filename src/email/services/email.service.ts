@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Unit } from '@prisma/client';
+import { isInvisibleOrControl } from '../../common/invisible-chars';
 
 function escapeHtml(str: string): string {
   return str
@@ -8,6 +9,43 @@ function escapeHtml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
+}
+
+// Plafond du titre de recette repris dans le sujet, en points de code : un
+// sujet trop long est tronqué ou rejeté par les messageries.
+export const MAX_SUBJECT_TITLE_LENGTH = 100;
+
+// Marques gauche-droite et droite-gauche : invisibles, absentes de la liste
+// partagée (qui sert aussi aux adresses) mais indésirables dans un sujet.
+const DIRECTION_MARKS = [0x200e, 0x200f];
+
+// Substituts isolés (texte mal formé) : refusés par certains fournisseurs.
+const isLoneSurrogate = (code: number) => code >= 0xd800 && code <= 0xdfff;
+
+// Un titre ne doit jamais porter de retour à la ligne, de caractère de contrôle
+// ou invisible dans un sujet (en-tête d'e-mail) : on les remplace par une
+// espace, on ramène toute suite d'espaces à une seule, puis on coupe **par
+// points de code** (jamais au milieu d'un emoji) en ajoutant « … » quand le
+// titre est tronqué. Le résultat ne dépasse jamais MAX_SUBJECT_TITLE_LENGTH
+// points de code, « … » compris.
+export function formatSubjectTitle(title: string): string {
+  const spaced = Array.from(title)
+    .map((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return isInvisibleOrControl(code) ||
+        DIRECTION_MARKS.includes(code) ||
+        isLoneSurrogate(code)
+        ? ' '
+        : char;
+    })
+    .join('');
+  const clean = spaced.replace(/\s+/g, ' ').trim();
+  const chars = Array.from(clean);
+  if (chars.length <= MAX_SUBJECT_TITLE_LENGTH) return clean;
+  return `${chars
+    .slice(0, MAX_SUBJECT_TITLE_LENGTH - 1)
+    .join('')
+    .trimEnd()}…`;
 }
 
 const BREVO_SEND_URL = 'https://api.brevo.com/v3/smtp/email';
@@ -82,7 +120,7 @@ export class EmailService {
 
     await this.send(
       to,
-      `Stock insuffisant pour "${recipeTitle}" — CookthatOne`,
+      `Stock insuffisant pour "${formatSubjectTitle(recipeTitle)}" — CookthatOne`,
       `
         <p>Bonjour ${escapeHtml(pseudo)},</p>
         <p>Vous avez validé la recette <strong>${escapeHtml(recipeTitle)}</strong>, mais votre stock ne couvrait pas tous les ingrédients nécessaires :</p>

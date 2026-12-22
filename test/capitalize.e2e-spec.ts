@@ -128,6 +128,7 @@ describe('Majuscule initiale (e2e)', () => {
     it('refuse un nom qui n’est pas une chaîne (400)', async () => {
       const res = await createIngredient(42).expect(400);
       expect(body<ErrorResponse>(res).message).toEqual([
+        'Le nom ne peut pas dépasser 120 caractères',
         'Le nom doit être une chaîne de caractères',
       ]);
     });
