@@ -33,11 +33,13 @@ import { Sanitize } from '../../common/decorators/sanitize.decorator';
 import {
   MAX_DESCRIPTION_LENGTH,
   MAX_INGREDIENT_NAME_LENGTH,
+  MAX_STEP_LENGTH,
+  MAX_TITLE_LENGTH,
+} from '../../common/limits';
+import {
   MAX_INGREDIENTS,
   MAX_QUANTITY,
-  MAX_STEP_LENGTH,
   MAX_STEPS,
-  MAX_TITLE_LENGTH,
 } from '../recipe-import.constants';
 
 // Bornes des durées et des portions : celles que l'aperçu applique déjà.

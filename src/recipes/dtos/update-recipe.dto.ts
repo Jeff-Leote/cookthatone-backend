@@ -5,6 +5,7 @@ import {
   IsOptional,
   IsPositive,
   IsString,
+  MaxLength,
   Min,
 } from 'class-validator';
 import {
@@ -14,6 +15,7 @@ import {
 } from '../../common/decorators/is-http-url.decorator';
 import { Capitalize } from '../../common/decorators/capitalize.decorator';
 import { Sanitize } from '../../common/decorators/sanitize.decorator';
+import { MAX_DESCRIPTION_LENGTH, MAX_TITLE_LENGTH } from '../../common/limits';
 
 export class UpdateRecipeDto {
   @IsOptional()
@@ -21,11 +23,17 @@ export class UpdateRecipeDto {
   @Capitalize()
   @IsString({ message: 'Le titre doit être une chaîne de caractères' })
   @IsNotEmpty({ message: 'Le titre ne peut pas être vide' })
+  @MaxLength(MAX_TITLE_LENGTH, {
+    message: `Le titre ne peut pas dépasser ${MAX_TITLE_LENGTH} caractères`,
+  })
   title?: string;
 
   @IsOptional()
   @Sanitize()
   @IsString({ message: 'La description doit être une chaîne de caractères' })
+  @MaxLength(MAX_DESCRIPTION_LENGTH, {
+    message: `La description ne peut pas dépasser ${MAX_DESCRIPTION_LENGTH} caractères`,
+  })
   description?: string;
 
   @IsOptional()
