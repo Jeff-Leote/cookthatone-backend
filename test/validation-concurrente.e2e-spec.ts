@@ -534,7 +534,8 @@ describe('Validation simultanée : repas et listes de courses (e2e)', () => {
         .set(as(tokens.user3))
         .send(actualRecipeId ? { done, actualRecipeId } : { done });
 
-    // Trois demandes par repas, les six en même temps.
+    // Trois demandes pour un repas, deux pour l'autre, les cinq en même temps :
+    // la file d'écritures de stock d'un utilisateur en accepte cinq (#142).
     const wave = (
       done: boolean,
       recipes: { one?: string; two?: string } = {},
@@ -543,7 +544,7 @@ describe('Validation simultanée : repas et listes de courses (e2e)', () => {
         ...Array.from({ length: 3 }, () =>
           validateWith(entryOne, done, recipes.one),
         ),
-        ...Array.from({ length: 3 }, () =>
+        ...Array.from({ length: 2 }, () =>
           validateWith(entryTwo, done, recipes.two),
         ),
       ]);
@@ -551,7 +552,7 @@ describe('Validation simultanée : repas et listes de courses (e2e)', () => {
     it('les validations, re-validations avec l’autre recette et dévalidations simultanées aboutissent toutes', async () => {
       for (let round = 0; round < ROUNDS; round++) {
         const first = await wave(true, { one: recipeOne, two: recipeTwo });
-        expect(statuses(first)).toEqual(Array<number>(6).fill(200));
+        expect(statuses(first)).toEqual(Array<number>(5).fill(200));
         expect(await consumptionsOf(entryOne)).toEqual(
           new Map([
             [xId, 200],
@@ -567,7 +568,7 @@ describe('Validation simultanée : repas et listes de courses (e2e)', () => {
 
         // Chaque repas est re-validé avec la recette de l'autre.
         const swapped = await wave(true, { one: recipeTwo, two: recipeOne });
-        expect(statuses(swapped)).toEqual(Array<number>(6).fill(200));
+        expect(statuses(swapped)).toEqual(Array<number>(5).fill(200));
         expect(await consumptionsOf(entryOne)).toEqual(
           new Map([
             [yId, 50],
@@ -582,7 +583,7 @@ describe('Validation simultanée : repas et listes de courses (e2e)', () => {
         );
 
         const undone = await wave(false);
-        expect(statuses(undone)).toEqual(Array<number>(6).fill(200));
+        expect(statuses(undone)).toEqual(Array<number>(5).fill(200));
         expect((await consumptionsOf(entryOne)).size).toBe(0);
         expect((await consumptionsOf(entryTwo)).size).toBe(0);
       }

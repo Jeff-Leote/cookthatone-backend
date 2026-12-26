@@ -1,11 +1,22 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma, Unit } from '@prisma/client';
+import {
+  CONCURRENT_OPERATION_MESSAGE,
+  STOCK_BUSY_MESSAGE,
+} from '../../common/messages';
+import {
+  StockBusyException,
+  StockQueueFullException,
+} from '../../common/stock-busy.exception';
+
 import { PrismaService } from '../../prisma/services/prisma.service';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import { IngredientsService } from './ingredients.service';
 
 describe('IngredientsService', () => {
   let service: IngredientsService;
+  let queue: UserWriteQueue;
   let prisma: {
     ingredient: {
       findMany: jest.Mock;
@@ -21,6 +32,7 @@ describe('IngredientsService', () => {
       update: jest.Mock;
       delete: jest.Mock;
     };
+    $queryRaw: jest.Mock;
     $transaction: jest.Mock;
   };
 
@@ -47,6 +59,8 @@ describe('IngredientsService', () => {
         update: jest.fn().mockResolvedValue({}),
         delete: jest.fn().mockResolvedValue({}),
       },
+      // Verrou de stock de l'utilisateur (`lockUserStock`).
+      $queryRaw: jest.fn().mockResolvedValue([]),
       $transaction: jest.fn(),
     };
     prisma.$transaction.mockImplementation(
@@ -57,10 +71,12 @@ describe('IngredientsService', () => {
       providers: [
         IngredientsService,
         { provide: PrismaService, useValue: prisma },
+        UserWriteQueue,
       ],
     }).compile();
 
     service = module.get<IngredientsService>(IngredientsService);
+    queue = module.get<UserWriteQueue>(UserWriteQueue);
   });
 
   it('should be defined', () => {
@@ -658,6 +674,246 @@ describe('IngredientsService', () => {
           { name: 'Sel', defaultUnit: Unit.G },
         ]),
       ).rejects.toBe(conflict);
+    });
+  });
+
+  describe('update() : verrou de stock de l’utilisateur (#142)', () => {
+    const prismaError = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError('erreur', {
+        code,
+        clientVersion: '7.8.0',
+      });
+    const record = (label: string, result: unknown) =>
+      jest.fn().mockImplementation(() => {
+        journal.push(label);
+        return Promise.resolve(result);
+      });
+    // Journal commun : l'ordre exact des accès pendant la transaction.
+    let journal: string[];
+    // Les deux requêtes brutes d'une écriture de stock, dans l'ordre : le délai
+    // d'attente des verrous, puis le verrou de l'utilisateur.
+    const recordSql = () =>
+      jest.fn().mockImplementation((parts: string[]) => {
+        journal.push(
+          parts.join('?').includes('set_config')
+            ? 'délai de verrou'
+            : 'verrou utilisateur',
+        );
+        return Promise.resolve([]);
+      });
+
+    beforeEach(() => {
+      journal = [];
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        defaultUnit: Unit.G,
+      });
+      prisma.$queryRaw = recordSql();
+      prisma.stock.findMany = record('lecture du stock', [
+        { id: 'stock-1', quantity: 1500, unit: Unit.G },
+      ]);
+      prisma.stock.update = record('conversion du stock', {});
+      prisma.ingredient.update = record('écriture ingrédient', {});
+    });
+
+    it('prend le verrou avant de lire le stock à convertir, puis écrit le stock, puis l’ingrédient', async () => {
+      await service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG });
+
+      expect(journal).toEqual([
+        'délai de verrou',
+        'verrou utilisateur',
+        'lecture du stock',
+        'conversion du stock',
+        'écriture ingrédient',
+      ]);
+      const values = (prisma.$queryRaw.mock.calls[1] as unknown[]).slice(1);
+      expect(String(values[0])).toContain('user-1');
+    });
+
+    it('ne prend aucun verrou quand le stock n’est pas touché (renommage seul)', async () => {
+      await service.update('user-1', 'ingredient-1', { name: 'Tomates' });
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('ne prend aucun verrou pour un ingrédient d’un autre utilisateur (404)', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        userId: 'someone-else',
+      });
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('répond 409 (et non 404 ni 500) quand la ligne de stock a disparu avant sa conversion', async () => {
+      prisma.stock.update.mockRejectedValue(prismaError('P2025'));
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+      expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+
+    it('répond 409 quand la suppression de la ligne arrondie à zéro la trouve déjà supprimée', async () => {
+      prisma.stock.findMany.mockResolvedValue([
+        { id: 'stock-1', quantity: 0.0004, unit: Unit.G },
+      ]);
+      prisma.stock.delete.mockRejectedValue(prismaError('P2025'));
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+    });
+
+    it('un interblocage PostgreSQL pendant la conversion donne un 409', async () => {
+      prisma.stock.update.mockRejectedValue(
+        Object.assign(new Error('deadlock detected'), {
+          name: 'DriverAdapterError',
+          cause: { originalCode: '40P01', kind: 'postgres' },
+        }),
+      );
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+    });
+
+    it('un ingrédient supprimé pendant la transaction reste un 404', async () => {
+      prisma.ingredient.update.mockRejectedValue(prismaError('P2025'));
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toThrow(new NotFoundException('Ingrédient introuvable'));
+    });
+
+    it('relance telle quelle une autre erreur de base pendant la conversion', async () => {
+      const unexpected = prismaError('P2003');
+      prisma.stock.update.mockRejectedValue(unexpected);
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toBe(unexpected);
+    });
+  });
+
+  describe('update() : file des écritures et attente de verrou (#142)', () => {
+    const lockTimeout = () =>
+      Object.assign(new Error('canceling statement due to lock timeout'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '55P03', kind: 'postgres' },
+      });
+    const expired = () =>
+      new Prisma.PrismaClientKnownRequestError('Transaction API error', {
+        code: 'P2028',
+        clientVersion: '7.8.0',
+      });
+
+    beforeEach(() => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        defaultUnit: Unit.G,
+      });
+      prisma.stock.findMany.mockResolvedValue([
+        { id: 'stock-1', quantity: 1500, unit: Unit.G },
+      ]);
+      prisma.ingredient.update.mockResolvedValue({});
+    });
+
+    it('un changement d’unité passe par la file de l’utilisateur du jeton, après les contrôles', async () => {
+      const run = jest.spyOn(queue, 'run');
+
+      await service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG });
+
+      expect(run).toHaveBeenCalledWith('user-1', expect.any(Function));
+      expect(
+        prisma.ingredient.findUnique.mock.invocationCallOrder[0],
+      ).toBeLessThan(run.mock.invocationCallOrder[0]);
+      expect(queue.trackedUsers).toBe(0);
+    });
+
+    it('un renommage seul ou un ingrédient refusé (404) n’entrent pas dans la file', async () => {
+      const run = jest.spyOn(queue, 'run');
+      await service.update('user-1', 'ingredient-1', { name: 'Tomates' });
+
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        userId: 'someone-else',
+      });
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('file pleine : refus immédiat (429) sans transaction ni écriture', async () => {
+      jest.spyOn(queue, 'run').mockRejectedValue(new StockQueueFullException());
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toBeInstanceOf(StockQueueFullException);
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['verrou de l’utilisateur (55P03)', lockTimeout],
+      ['transaction expirée (P2028)', expired],
+    ])(
+      '%s : 503 (ni 404 ni 409), rien n’est écrit',
+      async (_cause, makeError) => {
+        prisma.$queryRaw
+          .mockResolvedValueOnce([])
+          .mockRejectedValue(makeError());
+
+        const attempt = service.update('user-1', 'ingredient-1', {
+          defaultUnit: Unit.KG,
+        });
+
+        await expect(attempt).rejects.toBeInstanceOf(StockBusyException);
+        await expect(attempt).rejects.toThrow(STOCK_BUSY_MESSAGE);
+        expect(prisma.stock.findMany).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+        expect(prisma.ingredient.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it('attente trop longue pendant la conversion du stock : 503', async () => {
+      prisma.stock.update.mockRejectedValue(lockTimeout());
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toBeInstanceOf(StockBusyException);
+      expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+
+    it('les traductions existantes sont inchangées (ligne disparue : 409, ingrédient supprimé : 404)', async () => {
+      prisma.stock.update.mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('introuvable', {
+          code: 'P2025',
+          clientVersion: '7.8.0',
+        }),
+      );
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+
+      prisma.ingredient.update.mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('introuvable', {
+          code: 'P2025',
+          clientVersion: '7.8.0',
+        }),
+      );
+      await expect(
+        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
+      ).rejects.toThrow(new NotFoundException('Ingrédient introuvable'));
     });
   });
 });

@@ -7,6 +7,13 @@ import { Ingredient, Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { capitalizeFirst } from '../../common/capitalize';
 import {
+  limitLockWait,
+  lockUserStock,
+  rethrowConcurrencyConflict,
+  rethrowLockWaitTimeout,
+} from '../../common/concurrency';
+import { UserWriteQueue } from '../../common/user-write-queue';
+import {
   buildCatalogIndex,
   findInCatalog,
   normalizeIngredientName,
@@ -26,7 +33,10 @@ const FOREIGN_KEY_CONSTRAINT_VIOLATION = 'P2003';
 
 @Injectable()
 export class IngredientsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly userWrites: UserWriteQueue,
+  ) {}
 
   findAll(userId: string) {
     return this.prisma.ingredient.findMany({
@@ -242,38 +252,60 @@ export class IngredientsService {
       }
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const stocks = await tx.stock.findMany({ where: { ingredientId: id } });
-      for (const stock of stocks) {
-        const converted = convertQuantity(
-          stock.quantity,
-          stock.unit,
-          newUnit,
-          newEquivalence,
-        );
-        if (converted === null) {
-          throw new ConflictException(
-            `Le stock de « ${ingredient.name} » est en ${unitLabel(stock.unit)}, sans équivalent en ${unitLabel(newUnit)} : corrige-le d'abord`,
-          );
-        }
-        if (converted > 0) {
-          await tx.stock.update({
-            where: { id: stock.id },
-            data: { quantity: converted, unit: newUnit },
+    // Les contrôles ci-dessus sont faits : seule la conversion du stock passe
+    // par la file des écritures de stock de l'utilisateur. Une attente de
+    // verrou trop longue donne un 503 ; les autres erreurs gardent leur
+    // traduction (ingrédient supprimé en 404, nom pris en 409).
+    return this.userWrites.run(userId, () =>
+      this.prisma
+        .$transaction(async (tx) => {
+          // Attente des verrous bornée, puis verrou de stock de l'utilisateur avant
+          // de lire les lignes à convertir : une validation de repas ou de liste de
+          // courses simultanée ne peut ni lire l'ancienne unité ni écraser la
+          // quantité convertie.
+          await limitLockWait(tx);
+          await lockUserStock(tx, userId);
+          const stocks = await tx.stock.findMany({
+            where: { ingredientId: id },
           });
-        } else {
-          await tx.stock.delete({ where: { id: stock.id } });
-        }
-      }
-      return tx.ingredient.update({
-        where: { id },
-        data: {
-          ...(nameChanges ? { name: newName } : {}),
-          defaultUnit: newUnit,
-          gramsPerTablespoon: newEquivalence,
-        },
-      });
-    });
+          try {
+            for (const stock of stocks) {
+              const converted = convertQuantity(
+                stock.quantity,
+                stock.unit,
+                newUnit,
+                newEquivalence,
+              );
+              if (converted === null) {
+                throw new ConflictException(
+                  `Le stock de « ${ingredient.name} » est en ${unitLabel(stock.unit)}, sans équivalent en ${unitLabel(newUnit)} : corrige-le d'abord`,
+                );
+              }
+              if (converted > 0) {
+                await tx.stock.update({
+                  where: { id: stock.id },
+                  data: { quantity: converted, unit: newUnit },
+                });
+              } else {
+                await tx.stock.delete({ where: { id: stock.id } });
+              }
+            }
+          } catch (error) {
+            // Une ligne de stock disparue ou un interblocage donne un 409 propre ;
+            // seul l'ingrédient supprimé (écriture ci-dessous) reste un 404.
+            rethrowConcurrencyConflict(error);
+          }
+          return tx.ingredient.update({
+            where: { id },
+            data: {
+              ...(nameChanges ? { name: newName } : {}),
+              defaultUnit: newUnit,
+              gramsPerTablespoon: newEquivalence,
+            },
+          });
+        })
+        .catch(rethrowLockWaitTimeout),
+    );
   }
 
   async remove(userId: string, id: string) {

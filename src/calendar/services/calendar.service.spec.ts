@@ -6,16 +6,23 @@ import {
 } from '@nestjs/common';
 import { MealSlot, Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import { EmailService } from '../../email/services/email.service';
 import { RecipesService } from '../../recipes/services/recipes.service';
 import {
   ACCESS_DENIED_MESSAGE,
   CONCURRENT_OPERATION_MESSAGE,
+  STOCK_BUSY_MESSAGE,
 } from '../../common/messages';
+import {
+  StockBusyException,
+  StockQueueFullException,
+} from '../../common/stock-busy.exception';
 import { CalendarService } from './calendar.service';
 
 describe('CalendarService', () => {
   let service: CalendarService;
+  let queue: UserWriteQueue;
   let emailService: { sendInsufficientStockEmail: jest.Mock };
   let recipesService: { ensureOwnedRecipe: jest.Mock };
   let prisma: {
@@ -40,6 +47,7 @@ describe('CalendarService', () => {
       delete: jest.Mock;
     };
     user: { findUnique: jest.Mock };
+    $queryRaw: jest.Mock;
     $transaction: jest.Mock;
   };
 
@@ -77,6 +85,8 @@ describe('CalendarService', () => {
         delete: jest.fn().mockResolvedValue({}),
       },
       user: { findUnique: jest.fn().mockResolvedValue(null) },
+      // Verrou de stock de l'utilisateur (`lockUserStock`).
+      $queryRaw: jest.fn().mockResolvedValue([]),
       $transaction: jest.fn(),
     };
     // Interactive transaction mock: runs the callback with the same mocked
@@ -93,12 +103,14 @@ describe('CalendarService', () => {
       providers: [
         CalendarService,
         { provide: PrismaService, useValue: prisma },
+        UserWriteQueue,
         { provide: EmailService, useValue: emailService },
         { provide: RecipesService, useValue: recipesService },
       ],
     }).compile();
 
     service = module.get<CalendarService>(CalendarService);
+    queue = module.get<UserWriteQueue>(UserWriteQueue);
   });
 
   it('should be defined', () => {
@@ -895,6 +907,253 @@ describe('CalendarService', () => {
           prisma.calendarEntryConsumption.upsert.mock.invocationCallOrder[0];
         expect(cleared).toBeLessThan(written);
       });
+    });
+
+    describe('verrou de stock de l’utilisateur (#142)', () => {
+      const recipeLine = {
+        ingredientId: 'ing-a',
+        quantity: 10,
+        unit: Unit.G,
+        ingredient: { name: 'Farine' },
+      };
+      const consumption = {
+        ingredientId: 'ing-b',
+        quantity: 10,
+        unit: Unit.G,
+      };
+      // Journal commun : l'ordre exact des accès, du verrou de l'entrée aux
+      // lignes de stock.
+      let journal: string[];
+      // Les deux requêtes brutes d'une écriture de stock, dans l'ordre : le délai
+      // d'attente des verrous, puis le verrou de l'utilisateur.
+      const recordSql = () =>
+        jest.fn().mockImplementation((parts: string[]) => {
+          journal.push(
+            parts.join('?').includes('set_config')
+              ? 'délai de verrou'
+              : 'verrou utilisateur',
+          );
+          return Promise.resolve([]);
+        });
+      const record = (label: string, result: unknown) =>
+        jest.fn().mockImplementation(() => {
+          journal.push(label);
+          return Promise.resolve(result);
+        });
+
+      beforeEach(() => {
+        journal = [];
+        prisma.calendarEntry.update = record('entrée', entryWithRecipes);
+        prisma.$queryRaw = recordSql();
+        prisma.calendarEntryConsumption.findMany = record(
+          'lecture historique',
+          [consumption],
+        );
+        prisma.recipeIngredient.findMany.mockResolvedValue([recipeLine]);
+        prisma.stock.upsert = record('stock ing-b', {});
+        prisma.stock.findUnique = record('stock ing-a', null);
+      });
+
+      it('prend le verrou après celui de l’entrée et avant toute lecture ou écriture de stock', async () => {
+        await service.validate('user-1', 'entry-1', { done: true });
+
+        expect(journal).toEqual([
+          'délai de verrou',
+          'entrée',
+          'verrou utilisateur',
+          'lecture historique',
+          'stock ing-a',
+          'stock ing-b',
+        ]);
+      });
+
+      it('le prend aussi à la dévalidation, une seule fois par demande', async () => {
+        await service.validate('user-1', 'entry-1', { done: false });
+
+        expect(
+          journal.filter((label) => label === 'verrou utilisateur'),
+        ).toHaveLength(1);
+        expect(journal.slice(0, 4)).toEqual([
+          'délai de verrou',
+          'entrée',
+          'verrou utilisateur',
+          'lecture historique',
+        ]);
+      });
+
+      it('dérive la clé de l’utilisateur du jeton, pas du corps de la demande', async () => {
+        await service.validate('user-1', 'entry-1', { done: true });
+
+        const values = (prisma.$queryRaw.mock.calls[1] as unknown[]).slice(1);
+        expect(values).toHaveLength(1);
+        expect(String(values[0])).toContain('user-1');
+      });
+
+      it('ne le prend pas pour un repas d’un autre utilisateur (403, aucune écriture)', async () => {
+        prisma.calendarEntry.findUnique.mockResolvedValue({
+          ...ownedEntry,
+          userId: 'someone-else',
+        });
+
+        await expect(
+          service.validate('user-1', 'entry-1', { done: true }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+
+        expect(prisma.$queryRaw).not.toHaveBeenCalled();
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('ne le prend pas pour une recette d’un autre utilisateur (403 avant la transaction)', async () => {
+        recipesService.ensureOwnedRecipe.mockRejectedValue(
+          new ForbiddenException(ACCESS_DENIED_MESSAGE),
+        );
+
+        await expect(
+          service.validate('user-1', 'entry-1', { done: true }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+
+        expect(prisma.$queryRaw).not.toHaveBeenCalled();
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('ne le prend pas quand le repas a disparu avant le verrou de l’entrée (404)', async () => {
+        prisma.calendarEntry.update.mockRejectedValue(prismaError('P2025'));
+
+        await expect(
+          service.validate('user-1', 'entry-1', { done: true }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+
+        expect(journal).not.toContain('verrou utilisateur');
+      });
+
+      it('répond 409 sans toucher au stock si la prise du verrou est annulée par la base', async () => {
+        prisma.$queryRaw.mockResolvedValueOnce([]).mockRejectedValue(
+          Object.assign(new Error('deadlock detected'), {
+            name: 'DriverAdapterError',
+            cause: { originalCode: '40P01', kind: 'postgres' },
+          }),
+        );
+
+        await expect(
+          service.validate('user-1', 'entry-1', { done: true }),
+        ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+
+        expect(prisma.calendarEntryConsumption.findMany).not.toHaveBeenCalled();
+        expect(prisma.stock.upsert).not.toHaveBeenCalled();
+        expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe('file des écritures et attente de verrou (#142)', () => {
+    const entryWithRecipes = {
+      ...ownedEntry,
+      recipe: { id: 'recipe-1', title: 'Recette' },
+      actualRecipe: null,
+    };
+    const lockTimeout = () =>
+      Object.assign(new Error('canceling statement due to lock timeout'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '55P03', kind: 'postgres' },
+      });
+    const expired = () =>
+      new Prisma.PrismaClientKnownRequestError('Transaction API error', {
+        code: 'P2028',
+        clientVersion: '7.8.0',
+      });
+
+    beforeEach(() => {
+      prisma.calendarEntry.findUnique.mockResolvedValue(ownedEntry);
+      prisma.calendarEntry.update.mockResolvedValue(entryWithRecipes);
+    });
+
+    it('passe par la file de l’utilisateur du jeton, une fois les contrôles d’appartenance faits', async () => {
+      const run = jest.spyOn(queue, 'run');
+
+      await service.validate('user-1', 'entry-1', { done: true });
+
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run).toHaveBeenCalledWith('user-1', expect.any(Function));
+      expect(
+        recipesService.ensureOwnedRecipe.mock.invocationCallOrder[0],
+      ).toBeLessThan(run.mock.invocationCallOrder[0]);
+      expect(queue.trackedUsers).toBe(0);
+    });
+
+    it('n’entre pas dans la file pour un repas ou une recette refusés (403)', async () => {
+      const run = jest.spyOn(queue, 'run');
+      prisma.calendarEntry.findUnique.mockResolvedValue({
+        ...ownedEntry,
+        userId: 'someone-else',
+      });
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      prisma.calendarEntry.findUnique.mockResolvedValue(ownedEntry);
+      recipesService.ensureOwnedRecipe.mockRejectedValue(
+        new ForbiddenException(ACCESS_DENIED_MESSAGE),
+      );
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('refuse tout de suite quand la file est pleine : aucune transaction, aucune écriture', async () => {
+      jest.spyOn(queue, 'run').mockRejectedValue(new StockQueueFullException());
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).rejects.toBeInstanceOf(StockQueueFullException);
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.calendarEntry.update).not.toHaveBeenCalled();
+      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['verrou de l’utilisateur non obtenu à temps (55P03)', lockTimeout],
+      ['transaction expirée ou connexion non obtenue (P2028)', expired],
+    ])('%s : 503 sans rien écrire', async (_name, makeError) => {
+      prisma.$queryRaw.mockResolvedValueOnce([]).mockRejectedValue(makeError());
+
+      const attempt = service.validate('user-1', 'entry-1', { done: true });
+
+      await expect(attempt).rejects.toBeInstanceOf(StockBusyException);
+      await expect(attempt).rejects.toThrow(STOCK_BUSY_MESSAGE);
+      expect(prisma.calendarEntryConsumption.findMany).not.toHaveBeenCalled();
+      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.delete).not.toHaveBeenCalled();
+      expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
+    });
+
+    it('verrou de l’entrée non obtenu à temps : 503, le stock n’est pas touché', async () => {
+      prisma.calendarEntry.update.mockRejectedValue(lockTimeout());
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).rejects.toBeInstanceOf(StockBusyException);
+
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+    });
+
+    it('libère la file après un échec : la demande suivante passe', async () => {
+      prisma.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockRejectedValueOnce(lockTimeout());
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).rejects.toBeInstanceOf(StockBusyException);
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).resolves.toBe(entryWithRecipes);
+      expect(queue.trackedUsers).toBe(0);
     });
   });
 });
