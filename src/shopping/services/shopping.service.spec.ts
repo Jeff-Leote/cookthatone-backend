@@ -4,7 +4,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
-import { Unit } from '@prisma/client';
+import { Prisma, Unit } from '@prisma/client';
+import { CONCURRENT_OPERATION_MESSAGE } from '../../common/messages';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { ShoppingService } from './shopping.service';
 
@@ -1073,6 +1074,187 @@ describe('ShoppingService', () => {
       );
       expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(prisma.shoppingList.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('validate() et unvalidate() : demandes simultanées', () => {
+    const conflict = () =>
+      new Prisma.PrismaClientKnownRequestError('erreur', {
+        code: 'P2034',
+        clientVersion: '7.8.0',
+      });
+
+    it('réclame la liste avant toute lecture ou écriture de stock (validation)', async () => {
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.validate('user-1', 'list-1')).rejects.toThrow(
+        'Cette liste de courses est déjà validée',
+      );
+
+      expect(prisma.shoppingItem.findMany).not.toHaveBeenCalled();
+      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+    });
+
+    it('réclame la liste avant toute lecture ou écriture de stock (dévalidation)', async () => {
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.unvalidate('user-1', 'list-1')).rejects.toThrow(
+        "Cette liste de courses n'est pas validée",
+      );
+
+      expect(prisma.shoppingItem.findMany).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.delete).not.toHaveBeenCalled();
+    });
+
+    it("traduit un conflit d'écriture ou un interblocage en 409 à la validation", async () => {
+      prisma.shoppingList.updateMany.mockRejectedValue(conflict());
+
+      const attempt = service.validate('user-1', 'list-1');
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toThrow(CONCURRENT_OPERATION_MESSAGE);
+    });
+
+    it("traduit un conflit d'écriture ou un interblocage en 409 à la dévalidation", async () => {
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 1 });
+      prisma.shoppingItem.findMany.mockRejectedValue(conflict());
+
+      await expect(
+        service.unvalidate('user-1', 'list-1'),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('ne déguise pas une autre erreur en conflit', async () => {
+      const unexpected = new Error('panne');
+      prisma.shoppingList.updateMany.mockRejectedValue(unexpected);
+
+      await expect(service.validate('user-1', 'list-1')).rejects.toBe(
+        unexpected,
+      );
+    });
+
+    it("traduit un interblocage PostgreSQL (erreur de l'adaptateur sans code Prisma) en 409", async () => {
+      prisma.shoppingList.updateMany.mockRejectedValue(
+        Object.assign(new Error('deadlock detected'), {
+          name: 'DriverAdapterError',
+          cause: { originalCode: '40P01', kind: 'postgres' },
+        }),
+      );
+
+      await expect(service.validate('user-1', 'list-1')).rejects.toThrow(
+        new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+      );
+    });
+
+    type StockArgs = {
+      where: { userId_ingredientId: { ingredientId: string } };
+    };
+    const purchased = (ingredientId: string) => ({
+      id: `item-${ingredientId}`,
+      listId: 'list-1',
+      ingredientId,
+      quantityNeeded: 500,
+      quantityInStock: 100,
+      purchasedQuantity: 400,
+      unit: Unit.G,
+      checked: true,
+    });
+
+    it('valide en touchant le stock par identifiant d’ingrédient croissant', async () => {
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 1 });
+      prisma.shoppingItem.findMany.mockResolvedValue([
+        purchased('ing-c'),
+        purchased('ing-a'),
+        purchased('ing-b'),
+      ]);
+      const touched: string[] = [];
+      prisma.stock.findUnique.mockImplementation((args: StockArgs) => {
+        touched.push(args.where.userId_ingredientId.ingredientId);
+        return Promise.resolve(null);
+      });
+      prisma.stock.upsert.mockResolvedValue({});
+      prisma.shoppingItem.update.mockResolvedValue({});
+
+      await service.validate('user-1', 'list-1');
+
+      expect(touched).toEqual(['ing-a', 'ing-b', 'ing-c']);
+    });
+
+    it('dévalide en touchant le stock par identifiant d’ingrédient croissant', async () => {
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 1 });
+      prisma.shoppingItem.findMany.mockResolvedValue([
+        purchased('ing-b'),
+        purchased('ing-c'),
+        purchased('ing-a'),
+      ]);
+      const touched: string[] = [];
+      prisma.stock.findUnique.mockImplementation((args: StockArgs) => {
+        touched.push(args.where.userId_ingredientId.ingredientId);
+        return Promise.resolve(null);
+      });
+      prisma.shoppingItem.update.mockResolvedValue({});
+
+      await service.unvalidate('user-1', 'list-1');
+
+      expect(touched).toEqual(['ing-a', 'ing-b', 'ing-c']);
+    });
+
+    describe('ligne de stock disparue entre la lecture et l’écriture', () => {
+      const gone = () =>
+        new Prisma.PrismaClientKnownRequestError('introuvable', {
+          code: 'P2025',
+          clientVersion: '7.8.0',
+        });
+
+      beforeEach(() => {
+        prisma.shoppingList.updateMany.mockResolvedValue({ count: 1 });
+        prisma.shoppingItem.findMany.mockResolvedValue([purchased('ing-a')]);
+      });
+
+      it('répond 409 (et non 500) à la dévalidation quand la mise à jour trouve la ligne supprimée', async () => {
+        prisma.stock.findUnique.mockResolvedValue({
+          id: 'stock-a',
+          ingredientId: 'ing-a',
+          quantity: 900,
+          unit: Unit.G,
+        });
+        prisma.stock.update.mockRejectedValue(gone());
+
+        await expect(service.unvalidate('user-1', 'list-1')).rejects.toThrow(
+          new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+        );
+        expect(prisma.shoppingItem.update).not.toHaveBeenCalled();
+      });
+
+      it('répond 409 (et non 500) à la dévalidation quand la suppression trouve la ligne déjà supprimée', async () => {
+        prisma.stock.findUnique.mockResolvedValue({
+          id: 'stock-a',
+          ingredientId: 'ing-a',
+          quantity: 400,
+          unit: Unit.G,
+        });
+        prisma.stock.delete.mockRejectedValue(gone());
+
+        await expect(service.unvalidate('user-1', 'list-1')).rejects.toThrow(
+          new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+        );
+      });
+
+      it('répond 409 (et non 500) à la validation quand la ligne de stock a disparu avant sa mise à jour', async () => {
+        prisma.stock.findUnique.mockResolvedValue({
+          id: 'stock-a',
+          ingredientId: 'ing-a',
+          quantity: 50,
+          unit: Unit.KG,
+        });
+        prisma.stock.update.mockRejectedValue(gone());
+
+        await expect(service.validate('user-1', 'list-1')).rejects.toThrow(
+          new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+        );
+      });
     });
   });
 });

@@ -8,7 +8,10 @@ import { MealSlot, Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { EmailService } from '../../email/services/email.service';
 import { RecipesService } from '../../recipes/services/recipes.service';
-import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
+import {
+  ACCESS_DENIED_MESSAGE,
+  CONCURRENT_OPERATION_MESSAGE,
+} from '../../common/messages';
 import { CalendarService } from './calendar.service';
 
 describe('CalendarService', () => {
@@ -630,6 +633,268 @@ describe('CalendarService', () => {
           },
         }),
       );
+    });
+  });
+
+  describe('demandes simultanées sur un même repas', () => {
+    const entryWithRecipes = {
+      ...ownedEntry,
+      recipe: { id: 'recipe-1', title: 'Recette' },
+      actualRecipe: null,
+    };
+    const prismaError = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError('erreur', {
+        code,
+        clientVersion: '7.8.0',
+      });
+
+    beforeEach(() => {
+      prisma.calendarEntry.findUnique.mockResolvedValue(ownedEntry);
+      prisma.calendarEntry.update.mockResolvedValue(entryWithRecipes);
+    });
+
+    it("écrit l'entrée (verrou de ligne) avant de lire les consommations", async () => {
+      await service.validate('user-1', 'entry-1', { done: true });
+
+      expect(prisma.calendarEntry.update).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'entry-1', userId: 'user-1' } }),
+      );
+      const lock = prisma.calendarEntry.update.mock.invocationCallOrder[0];
+      const read =
+        prisma.calendarEntryConsumption.findMany.mock.invocationCallOrder[0];
+      expect(lock).toBeLessThan(read);
+    });
+
+    it('ne restitue rien quand une autre demande a déjà retiré les consommations (dévalidation)', async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue([]);
+
+      const result = await service.validate('user-1', 'entry-1', {
+        done: false,
+      });
+
+      expect(result).toBe(entryWithRecipes);
+      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+    });
+
+    it('restitue chaque consommation lue après le verrou, une seule fois', async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue([
+        { ingredientId: 'ingredient-1', quantity: 200, unit: Unit.G },
+      ]);
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(prisma.stock.upsert).toHaveBeenCalledTimes(1);
+      expect(prisma.stock.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({ update: { quantity: { increment: 200 } } }),
+      );
+      expect(prisma.calendarEntryConsumption.deleteMany).toHaveBeenCalledTimes(
+        1,
+      );
+    });
+
+    it("traduit un conflit d'écriture ou un interblocage en 409 en français", async () => {
+      prisma.calendarEntry.update.mockRejectedValue(prismaError('P2034'));
+
+      const attempt = service.validate('user-1', 'entry-1', { done: true });
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toThrow(CONCURRENT_OPERATION_MESSAGE);
+      expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
+    });
+
+    it('traduit aussi un conflit survenu pendant les mouvements de stock', async () => {
+      prisma.calendarEntryConsumption.findMany.mockRejectedValue(
+        prismaError('P2034'),
+      );
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: false }),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('répond 404 si le repas a disparu entre le contrôle et le verrou', async () => {
+      prisma.calendarEntry.update.mockRejectedValue(prismaError('P2025'));
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).rejects.toThrow(
+        new NotFoundException('Repas introuvable dans le calendrier'),
+      );
+      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+    });
+
+    it('ne déguise pas une autre erreur de base en conflit', async () => {
+      const unexpected = prismaError('P2003');
+      prisma.calendarEntry.update.mockRejectedValue(unexpected);
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: true }),
+      ).rejects.toBe(unexpected);
+    });
+
+    it("traduit un interblocage PostgreSQL (erreur de l'adaptateur sans code Prisma) en 409", async () => {
+      const deadlock = Object.assign(new Error('deadlock detected'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '40P01', kind: 'postgres' },
+      });
+      prisma.calendarEntryConsumption.findMany.mockRejectedValue(deadlock);
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: false }),
+      ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+    });
+
+    describe('ligne de stock disparue entre la lecture et l’écriture', () => {
+      const line = {
+        ingredientId: 'ingredient-1',
+        quantity: 200,
+        unit: Unit.G,
+        ingredient: { name: 'Farine' },
+      };
+      const stock = {
+        id: 'stock-1',
+        ingredientId: 'ingredient-1',
+        quantity: 500,
+        unit: Unit.G,
+      };
+
+      beforeEach(() => {
+        prisma.recipeIngredient.findMany.mockResolvedValue([line]);
+        prisma.stock.findUnique.mockResolvedValue(stock);
+      });
+
+      it('répond 409 (et non 500) quand la mise à jour trouve la ligne supprimée', async () => {
+        prisma.stock.update.mockRejectedValue(prismaError('P2025'));
+
+        await expect(
+          service.validate('user-1', 'entry-1', { done: true }),
+        ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+        expect(prisma.calendarEntryConsumption.upsert).not.toHaveBeenCalled();
+      });
+
+      it('répond 409 (et non 500) quand la suppression trouve la ligne déjà supprimée', async () => {
+        prisma.stock.findUnique.mockResolvedValue({ ...stock, quantity: 200 });
+        prisma.stock.delete.mockRejectedValue(prismaError('P2025'));
+
+        await expect(
+          service.validate('user-1', 'entry-1', { done: true }),
+        ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+      });
+    });
+
+    describe('ordre de parcours des lignes de stock', () => {
+      type StockArgs = {
+        where: { userId_ingredientId: { ingredientId: string } };
+      };
+      // Journal commun : une entrée par accès à une ligne de stock.
+      let accesses: string[];
+
+      beforeEach(() => {
+        accesses = [];
+        prisma.stock.upsert.mockImplementation((args: StockArgs) => {
+          accesses.push(
+            `restitue ${args.where.userId_ingredientId.ingredientId}`,
+          );
+          return Promise.resolve({});
+        });
+        prisma.stock.findUnique.mockImplementation((args: StockArgs) => {
+          accesses.push(
+            `consomme ${args.where.userId_ingredientId.ingredientId}`,
+          );
+          return Promise.resolve(null);
+        });
+      });
+
+      const recipeLine = (ingredientId: string) => ({
+        ingredientId,
+        quantity: 10,
+        unit: Unit.G,
+        ingredient: { name: ingredientId },
+      });
+      const consumption = (ingredientId: string) => ({
+        ingredientId,
+        quantity: 10,
+        unit: Unit.G,
+      });
+
+      it('restitue et consomme par identifiant d’ingrédient croissant, quel que soit l’ordre de lecture', async () => {
+        prisma.calendarEntryConsumption.findMany.mockResolvedValue([
+          consumption('ing-c'),
+          consumption('ing-a'),
+        ]);
+        prisma.recipeIngredient.findMany.mockResolvedValue([
+          recipeLine('ing-d'),
+          recipeLine('ing-b'),
+          recipeLine('ing-a'),
+        ]);
+
+        await service.validate('user-1', 'entry-1', { done: true });
+
+        expect(accesses).toEqual([
+          'restitue ing-a',
+          'consomme ing-a',
+          'consomme ing-b',
+          'restitue ing-c',
+          'consomme ing-d',
+        ]);
+      });
+
+      it('dévalide en restituant par identifiant croissant', async () => {
+        prisma.calendarEntryConsumption.findMany.mockResolvedValue([
+          consumption('ing-b'),
+          consumption('ing-a'),
+          consumption('ing-c'),
+        ]);
+
+        await service.validate('user-1', 'entry-1', { done: false });
+
+        expect(accesses).toEqual([
+          'restitue ing-a',
+          'restitue ing-b',
+          'restitue ing-c',
+        ]);
+      });
+
+      it('valide en consommant par identifiant croissant', async () => {
+        prisma.recipeIngredient.findMany.mockResolvedValue([
+          recipeLine('ing-c'),
+          recipeLine('ing-a'),
+          recipeLine('ing-b'),
+        ]);
+
+        await service.validate('user-1', 'entry-1', { done: true });
+
+        expect(accesses).toEqual([
+          'consomme ing-a',
+          'consomme ing-b',
+          'consomme ing-c',
+        ]);
+      });
+
+      it('efface l’ancien historique avant de consommer (une seule consommation par ingrédient)', async () => {
+        prisma.calendarEntryConsumption.findMany.mockResolvedValue([
+          consumption('ing-a'),
+        ]);
+        prisma.recipeIngredient.findMany.mockResolvedValue([
+          recipeLine('ing-a'),
+        ]);
+        prisma.stock.findUnique.mockResolvedValue({
+          id: 'stock-a',
+          ingredientId: 'ing-a',
+          quantity: 100,
+          unit: Unit.G,
+        });
+
+        await service.validate('user-1', 'entry-1', { done: true });
+
+        const cleared =
+          prisma.calendarEntryConsumption.deleteMany.mock
+            .invocationCallOrder[0];
+        const written =
+          prisma.calendarEntryConsumption.upsert.mock.invocationCallOrder[0];
+        expect(cleared).toBeLessThan(written);
+      });
     });
   });
 });
