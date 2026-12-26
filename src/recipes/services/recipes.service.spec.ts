@@ -151,6 +151,35 @@ describe('RecipesService', () => {
     );
   });
 
+  describe('ensureOwnedRecipe()', () => {
+    it("rend la recette de l'utilisateur", async () => {
+      prisma.recipe.findUnique.mockResolvedValue(ownedRecipe);
+
+      await expect(
+        service.ensureOwnedRecipe('user-1', 'recipe-1'),
+      ).resolves.toEqual(ownedRecipe);
+    });
+
+    it('refuse une recette introuvable (404)', async () => {
+      prisma.recipe.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.ensureOwnedRecipe('user-1', 'missing'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it("refuse une recette d'un autre utilisateur (403)", async () => {
+      prisma.recipe.findUnique.mockResolvedValue({
+        ...ownedRecipe,
+        userId: 'someone-else',
+      });
+
+      await expect(
+        service.ensureOwnedRecipe('user-1', 'recipe-1'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
   // T10: create() dto complet avec ingr. + etapes -> recette creee
   it('creates a recipe with nested ingredients and steps', async () => {
     prisma.recipe.create.mockResolvedValue({

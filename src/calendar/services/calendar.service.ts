@@ -10,6 +10,7 @@ import { PrismaService } from '../../prisma/services/prisma.service';
 import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import { convertQuantity, roundQuantity, unitLabel } from '../../common/units';
 import { EmailService, StockDeficit } from '../../email/services/email.service';
+import { RecipesService } from '../../recipes/services/recipes.service';
 import { CreateCalendarEntryDto } from '../dtos/create-calendar-entry.dto';
 import { MoveCalendarEntryDto } from '../dtos/move-calendar-entry.dto';
 import { ValidateCalendarEntryDto } from '../dtos/validate-calendar-entry.dto';
@@ -18,10 +19,12 @@ const UNIQUE_CONSTRAINT_VIOLATION = 'P2002';
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 // Le frontend affiche le titre de la recette planifiée (et de la recette
-// réellement cuisinée si elle diffère) sans requête supplémentaire.
+// réellement cuisinée si elle diffère) sans requête supplémentaire : on ne
+// renvoie que ces deux champs, pas la recette entière.
+const CALENDAR_RECIPE_SELECT = { id: true, title: true } as const;
 const CALENDAR_ENTRY_INCLUDE = {
-  recipe: true,
-  actualRecipe: true,
+  recipe: { select: CALENDAR_RECIPE_SELECT },
+  actualRecipe: { select: CALENDAR_RECIPE_SELECT },
 } satisfies Prisma.CalendarEntryInclude;
 
 function startOfWeek(date: Date): Date {
@@ -40,6 +43,7 @@ export class CalendarService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly emailService: EmailService,
+    private readonly recipesService: RecipesService,
   ) {}
 
   findWeek(userId: string, date?: Date) {
@@ -62,6 +66,8 @@ export class CalendarService {
   }
 
   async create(userId: string, dto: CreateCalendarEntryDto) {
+    await this.recipesService.ensureOwnedRecipe(userId, dto.recipeId);
+
     try {
       return await this.prisma.calendarEntry.create({
         data: {
@@ -110,6 +116,12 @@ export class CalendarService {
     const actualRecipeId = willBeDone
       ? (dto.actualRecipeId ?? entry.recipeId)
       : null;
+
+    // Avant toute écriture (et donc avant tout mouvement de stock) : la recette
+    // cuisinée doit appartenir à l'utilisateur, comme pour les routes de recettes.
+    if (actualRecipeId) {
+      await this.recipesService.ensureOwnedRecipe(userId, actualRecipeId);
+    }
 
     const { updated, deficits } = await this.prisma.$transaction(async (tx) => {
       // On annule d'abord la consommation précédente (si le repas était

@@ -1,4 +1,8 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
@@ -1003,6 +1007,71 @@ describe('ShoppingService', () => {
       await expect(
         service.generate('user-1', { periodStart: start, periodEnd: end }),
       ).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.shoppingList.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('generate() : données de l’utilisateur seulement', () => {
+    const period = {
+      periodStart: new Date('2026-07-06'),
+      periodEnd: new Date('2026-07-06'),
+    };
+    const entry = {
+      plannedDate: new Date('2026-07-06'),
+      servings: 2,
+      recipe: {
+        title: 'Recette',
+        servings: 2,
+        recipeIngredients: [
+          { ingredientId: 'ingredient-1', quantity: 500, unit: Unit.G },
+        ],
+      },
+    };
+
+    it('ne lit que les entrées dont la recette est à l’utilisateur et ses ingrédients', async () => {
+      prisma.calendarEntry.findMany.mockResolvedValue([entry]);
+      prisma.stock.findMany.mockResolvedValue([]);
+      prisma.ingredient.findMany.mockResolvedValue([
+        { id: 'ingredient-1', name: 'Farine', defaultUnit: Unit.G },
+      ]);
+      prisma.shoppingList.create.mockImplementation(
+        (args: { data: { items?: { create: unknown[] } } }) =>
+          Promise.resolve({
+            ...ownedList,
+            items: args.data.items?.create ?? [],
+          }),
+      );
+
+      const result = await service.generate('user-1', period);
+
+      expect(result[0].items).toHaveLength(1);
+      expect(prisma.calendarEntry.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            userId: 'user-1',
+            recipe: { userId: 'user-1' },
+          }) as unknown,
+        }),
+      );
+      expect(prisma.ingredient.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['ingredient-1'] }, userId: 'user-1' },
+      });
+    });
+
+    it('refuse en 404 un ingrédient absent du catalogue, sans écriture ni nom dans le message', async () => {
+      prisma.calendarEntry.findMany.mockResolvedValue([entry]);
+      prisma.stock.findMany.mockResolvedValue([]);
+      prisma.ingredient.findMany.mockResolvedValue([]);
+
+      const error = await service
+        .generate('user-1', period)
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(NotFoundException);
+      expect((error as NotFoundException).message).toBe(
+        'Ingrédient introuvable',
+      );
+      expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(prisma.shoppingList.create).not.toHaveBeenCalled();
     });
   });
