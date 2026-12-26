@@ -79,8 +79,8 @@ export class RecipeImportConfirmService {
           );
         } catch (error) {
           // Deux confirmations simultanées qui créent le même nom : la seconde
-          // échoue sur l'unicité (sensible à la casse), puis retrouve
-          // l'ingrédient de la première au deuxième passage.
+          // échoue sur l'unicité (insensible à la casse depuis #82), puis
+          // retrouve l'ingrédient de la première au deuxième passage.
           if (isPrismaError(error, UNIQUE_CONSTRAINT_VIOLATION)) {
             if (attempt < MAX_ATTEMPTS) continue;
             throw new ConflictException(IMPORT_MESSAGES.confirmConflict);
