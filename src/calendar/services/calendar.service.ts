@@ -5,8 +5,12 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
+import {
+  compareIds,
+  rethrowConcurrencyConflict,
+} from '../../common/concurrency';
 import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import { convertQuantity, roundQuantity, unitLabel } from '../../common/units';
 import { EmailService, StockDeficit } from '../../email/services/email.service';
@@ -16,7 +20,12 @@ import { MoveCalendarEntryDto } from '../dtos/move-calendar-entry.dto';
 import { ValidateCalendarEntryDto } from '../dtos/validate-calendar-entry.dto';
 
 const UNIQUE_CONSTRAINT_VIOLATION = 'P2002';
+const RECORD_NOT_FOUND = 'P2025';
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+type RecipeLine = Prisma.RecipeIngredientGetPayload<{
+  include: { ingredient: true };
+}>;
 
 // Le frontend affiche le titre de la recette planifiée (et de la recette
 // réellement cuisinée si elle diffère) sans requête supplémentaire : on ne
@@ -123,34 +132,47 @@ export class CalendarService {
       await this.recipesService.ensureOwnedRecipe(userId, actualRecipeId);
     }
 
-    const { updated, deficits } = await this.prisma.$transaction(async (tx) => {
-      // On annule d'abord la consommation précédente (si le repas était
-      // déjà validé) pour repartir sur une base propre, que ce soit pour
-      // dévalider ou pour re-valider avec une recette différente.
-      await this.restoreConsumption(tx, userId, id);
+    const { updated, deficits } = await this.prisma
+      .$transaction(async (tx) => {
+        // L'écriture de l'entrée vient en premier : elle prend le verrou de
+        // ligne, donc une seconde demande sur le même repas attend la fin de
+        // celle-ci, puis relit des consommations déjà validées (un seul
+        // restitue, un seul consomme). Le résultat est celui de deux demandes
+        // successives.
+        const updated = await tx.calendarEntry
+          .update({
+            where: { id, userId },
+            data: {
+              done: willBeDone,
+              actualRecipeId,
+              validatedAt: willBeDone ? new Date() : null,
+            },
+            include: CALENDAR_ENTRY_INCLUDE,
+          })
+          .catch((error: unknown) => {
+            // Repas supprimé entre le contrôle d'appartenance et le verrou.
+            if (
+              error instanceof Prisma.PrismaClientKnownRequestError &&
+              error.code === RECORD_NOT_FOUND
+            ) {
+              throw new NotFoundException(
+                'Repas introuvable dans le calendrier',
+              );
+            }
+            throw error;
+          });
 
-      const deficits = willBeDone
-        ? await this.consumeForRecipe(
-            tx,
-            userId,
-            id,
-            actualRecipeId!,
-            entry.servings,
-          )
-        : [];
-
-      const updated = await tx.calendarEntry.update({
-        where: { id },
-        data: {
-          done: willBeDone,
+        const deficits = await this.moveStock(
+          tx,
+          userId,
+          id,
           actualRecipeId,
-          validatedAt: willBeDone ? new Date() : null,
-        },
-        include: CALENDAR_ENTRY_INCLUDE,
-      });
+          entry.servings,
+        );
 
-      return { updated, deficits };
-    });
+        return { updated, deficits };
+      })
+      .catch(rethrowConcurrencyConflict);
 
     if (deficits.length > 0) {
       const user = await this.prisma.user.findUnique({
@@ -169,140 +191,187 @@ export class CalendarService {
     return updated;
   }
 
-  // Remet au stock exactement ce qui avait été consommé pour ce repas, puis
-  // efface l'historique de consommation : le stock peut avoir changé depuis
-  // (autre repas cuisine dans l'intervalle), donc on ne recalcule rien, on
-  // annule précisément le mouvement précédent.
-  private async restoreConsumption(
+  // Annule la consommation précédente de ce repas (si déjà validé) puis, pour
+  // une validation, consomme le stock pour la recette cuisinée : on repart
+  // d'une base propre, que ce soit pour dévalider ou pour re-valider avec une
+  // recette différente. À n'appeler qu'une fois le verrou de l'entrée pris
+  // (voir `validate`), sinon deux appels simultanés liraient les mêmes
+  // consommations et restitueraient deux fois.
+  //
+  // Les lignes de stock sont parcourues par identifiant d'ingrédient croissant,
+  // restitution et consommation d'un même ingrédient ensemble : deux
+  // transactions qui partagent des ingrédients les verrouillent donc toujours
+  // dans le même ordre et ne peuvent pas s'interbloquer.
+  private async moveStock(
     tx: Prisma.TransactionClient,
     userId: string,
     calendarEntryId: string,
-  ) {
-    const consumptions = await tx.calendarEntryConsumption.findMany({
+    recipeId: string | null,
+    servings: number,
+  ): Promise<StockDeficit[]> {
+    // Le stock peut avoir changé depuis (autre repas cuisiné dans
+    // l'intervalle), donc on ne recalcule rien : on annule précisément le
+    // mouvement précédent.
+    const previous = await tx.calendarEntryConsumption.findMany({
       where: { calendarEntryId },
     });
-
-    for (const consumption of consumptions) {
-      await tx.stock.upsert({
-        where: {
-          userId_ingredientId: {
-            userId,
-            ingredientId: consumption.ingredientId,
-          },
-        },
-        create: {
-          userId,
-          ingredientId: consumption.ingredientId,
-          quantity: consumption.quantity,
-          unit: consumption.unit,
-        },
-        update: { quantity: { increment: consumption.quantity } },
-      });
-    }
-
     await tx.calendarEntryConsumption.deleteMany({
       where: { calendarEntryId },
     });
+
+    const { lines, ratio } = recipeId
+      ? await this.loadRecipeLines(tx, recipeId, servings)
+      : { lines: [], ratio: 1 };
+
+    const ingredientIds = [
+      ...new Set([
+        ...previous.map((consumption) => consumption.ingredientId),
+        ...lines.map((line) => line.ingredientId),
+      ]),
+    ].sort(compareIds);
+
+    const deficits: StockDeficit[] = [];
+    for (const ingredientId of ingredientIds) {
+      for (const consumption of previous) {
+        if (consumption.ingredientId === ingredientId) {
+          await this.restoreOne(tx, userId, consumption);
+        }
+      }
+      for (const line of lines) {
+        if (line.ingredientId === ingredientId) {
+          const deficit = await this.consumeLine(
+            tx,
+            userId,
+            calendarEntryId,
+            line,
+            ratio,
+          );
+          if (deficit) {
+            deficits.push(deficit);
+          }
+        }
+      }
+    }
+    return deficits;
   }
 
-  // Consomme le stock disponible pour chaque ingrédient de la recette, sans
-  // jamais le faire passer sous zero. Le manque eventuel est retourne pour
-  // notifier l'utilisateur (email), la validation n'est jamais bloquee.
-  private async consumeForRecipe(
+  private async restoreOne(
     tx: Prisma.TransactionClient,
     userId: string,
-    calendarEntryId: string,
+    consumption: { ingredientId: string; quantity: number; unit: Unit },
+  ) {
+    await tx.stock.upsert({
+      where: {
+        userId_ingredientId: { userId, ingredientId: consumption.ingredientId },
+      },
+      create: {
+        userId,
+        ingredientId: consumption.ingredientId,
+        quantity: consumption.quantity,
+        unit: consumption.unit,
+      },
+      update: { quantity: { increment: consumption.quantity } },
+    });
+  }
+
+  private async loadRecipeLines(
+    tx: Prisma.TransactionClient,
     recipeId: string,
     servings: number,
-  ): Promise<StockDeficit[]> {
+  ) {
     const recipe = await tx.recipe.findUnique({
       where: { id: recipeId },
       select: { servings: true },
     });
-    // Les quantités de la recette sont définies pour son nombre de portions
-    // de base ; on les met à l'échelle du nombre de portions confirmé pour
-    // ce repas.
-    const ratio = servings / (recipe?.servings ?? 1);
-
-    const recipeIngredients = await tx.recipeIngredient.findMany({
+    const lines = await tx.recipeIngredient.findMany({
       where: { recipeId },
       include: { ingredient: true },
     });
+    // Les quantités de la recette sont définies pour son nombre de portions
+    // de base ; on les met à l'échelle du nombre de portions confirmé pour
+    // ce repas.
+    return { lines, ratio: servings / (recipe?.servings ?? 1) };
+  }
 
-    const deficits: StockDeficit[] = [];
-    for (const recipeIngredient of recipeIngredients) {
-      const stock = await tx.stock.findUnique({
+  // Consomme le stock disponible pour un ingrédient de la recette, sans
+  // jamais le faire passer sous zéro. Le manque éventuel est retourné pour
+  // notifier l'utilisateur (e-mail), la validation n'est jamais bloquée.
+  private async consumeLine(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    calendarEntryId: string,
+    recipeIngredient: RecipeLine,
+    ratio: number,
+  ): Promise<StockDeficit | null> {
+    const stock = await tx.stock.findUnique({
+      where: {
+        userId_ingredientId: {
+          userId,
+          ingredientId: recipeIngredient.ingredientId,
+        },
+      },
+    });
+
+    // Le stock est la référence : le besoin est converti dans son unité.
+    // Sans stock, rien à consommer et le manque garde l'unité de la recette.
+    let neededQuantity = recipeIngredient.quantity * ratio;
+    let unit = recipeIngredient.unit;
+    if (stock) {
+      const converted = convertQuantity(
+        neededQuantity,
+        recipeIngredient.unit,
+        stock.unit,
+        recipeIngredient.ingredient.gramsPerTablespoon,
+      );
+      if (converted === null) {
+        // La validation d'un repas n'est jamais bloquée : on laisse le stock
+        // intact plutôt que de retirer des quantités sans rapport.
+        this.logger.warn(
+          `Unités incompatibles pour « ${recipeIngredient.ingredient.name} » : ${unitLabel(recipeIngredient.unit)} dans la recette, ${unitLabel(stock.unit)} en stock`,
+        );
+        return null;
+      }
+      neededQuantity = converted;
+      unit = stock.unit;
+    }
+    const available = stock?.quantity ?? 0;
+    const consumed = Math.min(available, neededQuantity);
+    const missing = roundQuantity(neededQuantity - consumed);
+
+    if (consumed > 0 && stock) {
+      const remaining = available - consumed;
+      if (remaining > 0) {
+        await tx.stock.update({
+          where: { id: stock.id },
+          data: { quantity: remaining },
+        });
+      } else {
+        await tx.stock.delete({ where: { id: stock.id } });
+      }
+      await tx.calendarEntryConsumption.upsert({
         where: {
-          userId_ingredientId: {
-            userId,
+          calendarEntryId_ingredientId: {
+            calendarEntryId,
             ingredientId: recipeIngredient.ingredientId,
           },
         },
+        create: {
+          calendarEntryId,
+          ingredientId: recipeIngredient.ingredientId,
+          quantity: consumed,
+          unit,
+        },
+        update: { quantity: consumed },
       });
+    }
 
-      // Le stock est la référence : le besoin est converti dans son unité.
-      // Sans stock, rien à consommer et le manque garde l'unité de la recette.
-      let neededQuantity = recipeIngredient.quantity * ratio;
-      let unit = recipeIngredient.unit;
-      if (stock) {
-        const converted = convertQuantity(
-          neededQuantity,
-          recipeIngredient.unit,
-          stock.unit,
-          recipeIngredient.ingredient.gramsPerTablespoon,
-        );
-        if (converted === null) {
-          // La validation d'un repas n'est jamais bloquée : on laisse le stock
-          // intact plutôt que de retirer des quantités sans rapport.
-          this.logger.warn(
-            `Unités incompatibles pour « ${recipeIngredient.ingredient.name} » : ${unitLabel(recipeIngredient.unit)} dans la recette, ${unitLabel(stock.unit)} en stock`,
-          );
-          continue;
-        }
-        neededQuantity = converted;
-        unit = stock.unit;
-      }
-      const available = stock?.quantity ?? 0;
-      const consumed = Math.min(available, neededQuantity);
-      const missing = roundQuantity(neededQuantity - consumed);
-
-      if (consumed > 0 && stock) {
-        const remaining = available - consumed;
-        if (remaining > 0) {
-          await tx.stock.update({
-            where: { id: stock.id },
-            data: { quantity: remaining },
-          });
-        } else {
-          await tx.stock.delete({ where: { id: stock.id } });
-        }
-        await tx.calendarEntryConsumption.upsert({
-          where: {
-            calendarEntryId_ingredientId: {
-              calendarEntryId,
-              ingredientId: recipeIngredient.ingredientId,
-            },
-          },
-          create: {
-            calendarEntryId,
-            ingredientId: recipeIngredient.ingredientId,
-            quantity: consumed,
-            unit,
-          },
-          update: { quantity: consumed },
-        });
-      }
-
-      if (missing > 0) {
-        deficits.push({
+    return missing > 0
+      ? {
           ingredientName: recipeIngredient.ingredient.name,
           missing,
           unit,
-        });
-      }
-    }
-
-    return deficits;
+        }
+      : null;
   }
 
   async remove(userId: string, id: string) {

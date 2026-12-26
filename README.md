@@ -55,7 +55,7 @@ npm run test:cov   # tests unitaires (Jest, mocks Prisma)
 npm run test:e2e   # tests e2e (Postgres + Redis locaux requis)
 ```
 
-1172 tests unitaires · 51 suites · 14 suites e2e (226 tests)
+1203 tests unitaires · 52 suites · 15 suites e2e (236 tests)
 
 ## Sécurité
 
