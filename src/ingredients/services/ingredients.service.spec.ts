@@ -289,6 +289,179 @@ describe('IngredientsService', () => {
       expect(prisma.ingredient.update).not.toHaveBeenCalled();
     });
   });
+
+  describe('update() : renommage (#135)', () => {
+    const duplicate = () =>
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: '7.8.0',
+      });
+
+    it('renomme un ingrédient sans toucher au stock ni aux recettes', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+      prisma.ingredient.update.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'Tomates',
+      });
+
+      const result = await service.update('user-1', 'ingredient-1', {
+        name: 'Tomates',
+      });
+
+      expect(result.name).toBe('Tomates');
+      expect(prisma.ingredient.update).toHaveBeenCalledWith({
+        where: { id: 'ingredient-1' },
+        data: { name: 'Tomates' },
+      });
+      expect(prisma.stock.findMany).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.recipeIngredient.findMany).not.toHaveBeenCalled();
+    });
+
+    it('autorise de ne changer que la casse du nom', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'farine',
+      });
+      prisma.ingredient.update.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'Farine',
+      });
+
+      const result = await service.update('user-1', 'ingredient-1', {
+        name: 'Farine',
+      });
+
+      expect(result.name).toBe('Farine');
+      expect(prisma.ingredient.update).toHaveBeenCalledWith({
+        where: { id: 'ingredient-1' },
+        data: { name: 'Farine' },
+      });
+    });
+
+    it('ne change rien et ne renvoie pas d’erreur pour le même nom', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+
+      const result = await service.update('user-1', 'ingredient-1', {
+        name: ownedIngredient.name,
+      });
+
+      expect(result).toEqual(ownedIngredient);
+      expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+
+    it('renvoie 409 quand le nom est déjà pris par un autre ingrédient', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+      prisma.ingredient.update.mockRejectedValue(duplicate());
+
+      const attempt = service.update('user-1', 'ingredient-1', {
+        name: 'Oignon',
+      });
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toThrow('Cet ingrédient existe déjà');
+    });
+
+    it('renvoie 409 si le nom est pris pendant un changement d’unité', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        defaultUnit: Unit.G,
+      });
+      prisma.ingredient.update.mockRejectedValue(duplicate());
+
+      await expect(
+        service.update('user-1', 'ingredient-1', {
+          name: 'Oignon',
+          defaultUnit: Unit.KG,
+        }),
+      ).rejects.toThrow('Cet ingrédient existe déjà');
+    });
+
+    it('renomme et change l’unité ensemble', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        defaultUnit: Unit.G,
+      });
+      prisma.ingredient.update.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'Tomates',
+        defaultUnit: Unit.KG,
+      });
+
+      await service.update('user-1', 'ingredient-1', {
+        name: 'Tomates',
+        defaultUnit: Unit.KG,
+      });
+
+      expect(prisma.ingredient.update).toHaveBeenCalledWith({
+        where: { id: 'ingredient-1' },
+        data: { name: 'Tomates', defaultUnit: Unit.KG },
+      });
+    });
+
+    it('laisse remonter une autre erreur de base sans la déguiser en conflit', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+      const failure = new Error('Connexion perdue');
+      prisma.ingredient.update.mockRejectedValue(failure);
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { name: 'Tomates' }),
+      ).rejects.toBe(failure);
+    });
+
+    it('renvoie 404 quand l’ingrédient est supprimé entre la lecture et l’écriture', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+      prisma.ingredient.update.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Record not found', {
+          code: 'P2025',
+          clientVersion: '7.8.0',
+        }),
+      );
+
+      const attempt = service.update('user-1', 'ingredient-1', {
+        name: 'Tomates',
+      });
+
+      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+      await expect(attempt).rejects.toThrow('Ingrédient introuvable');
+    });
+
+    it('refuse de renommer l’ingrédient d’un autre utilisateur (404, rien n’est écrit)', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        userId: 'someone-else',
+      });
+
+      await expect(
+        service.update('user-1', 'ingredient-1', { name: 'Tomates' }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+
+    it('renvoie 404 pour un ingrédient inconnu', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.update('user-1', 'inconnu', { name: 'Tomates' }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+
+    it('garde le nom quand la modification n’en contient pas', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+      prisma.ingredient.update.mockResolvedValue(ownedIngredient);
+
+      await service.update('user-1', 'ingredient-1', {
+        gramsPerTablespoon: 12,
+      });
+
+      expect(prisma.ingredient.update).toHaveBeenCalledWith({
+        where: { id: 'ingredient-1' },
+        data: { gramsPerTablespoon: 12 },
+      });
+    });
+  });
+
   describe('update() avec une équivalence', () => {
     it('converts the stock between weight and volume when the equivalence exists', async () => {
       prisma.ingredient.findUnique.mockResolvedValue({

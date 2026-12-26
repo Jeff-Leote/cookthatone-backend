@@ -21,6 +21,7 @@ import { CreateIngredientDto } from '../dtos/create-ingredient.dto';
 import { UpdateIngredientDto } from '../dtos/update-ingredient.dto';
 
 const UNIQUE_CONSTRAINT_VIOLATION = 'P2002';
+const RECORD_NOT_FOUND = 'P2025';
 const FOREIGN_KEY_CONSTRAINT_VIOLATION = 'P2003';
 
 @Injectable()
@@ -45,14 +46,33 @@ export class IngredientsService {
         },
       });
     } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === UNIQUE_CONSTRAINT_VIOLATION
-      ) {
-        throw new ConflictException('Cet ingrédient existe déjà');
-      }
-      throw error;
+      throw this.translateDuplicate(error);
     }
+  }
+
+  // Le nom est unique par utilisateur, casse comprise (index sur lower(name)) :
+  // une violation d'unicité devient un conflit lisible, toute autre erreur
+  // remonte telle quelle.
+  private translateDuplicate(error: unknown): unknown {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === UNIQUE_CONSTRAINT_VIOLATION
+    ) {
+      return new ConflictException('Cet ingrédient existe déjà');
+    }
+    return error;
+  }
+
+  // Ligne supprimée entre la lecture et l'écriture : même réponse qu'un
+  // ingrédient inconnu, plutôt qu'une erreur 500.
+  private translateMissing(error: unknown): unknown {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === RECORD_NOT_FOUND
+    ) {
+      return new NotFoundException('Ingrédient introuvable');
+    }
+    return error;
   }
 
   // Rapproche chaque nom du catalogue de l'utilisateur (même règle que l'aperçu
@@ -123,8 +143,24 @@ export class IngredientsService {
   // le stock est converti. D'une famille à l'autre (g et ml), il faut
   // l'équivalence de l'ingrédient (poids d'une cuillère à soupe) ; sans elle,
   // le changement est refusé tant que l'ingrédient est utilisé, plutôt que
-  // d'inventer une équivalence.
+  // d'inventer une équivalence. Le nom se corrige aussi (faute d'orthographe) :
+  // les recettes, le stock et les courses pointent vers l'ingrédient par son
+  // identifiant et affichent donc le nouveau nom sans autre écriture. Changer
+  // seulement la casse reste permis : la ligne n'entre pas en conflit avec
+  // elle-même.
   async update(userId: string, id: string, dto: UpdateIngredientDto) {
+    try {
+      return await this.applyUpdate(userId, id, dto);
+    } catch (error) {
+      throw this.translateMissing(this.translateDuplicate(error));
+    }
+  }
+
+  private async applyUpdate(
+    userId: string,
+    id: string,
+    dto: UpdateIngredientDto,
+  ) {
     const ingredient = await this.prisma.ingredient.findUnique({
       where: { id },
     });
@@ -135,15 +171,20 @@ export class IngredientsService {
     const newUnit = dto.defaultUnit ?? ingredient.defaultUnit;
     const newEquivalence =
       dto.gramsPerTablespoon ?? ingredient.gramsPerTablespoon;
+    const newName = dto.name ?? ingredient.name;
+    const nameChanges = newName !== ingredient.name;
     const unitChanges = newUnit !== ingredient.defaultUnit;
     const equivalenceChanges = newEquivalence !== ingredient.gramsPerTablespoon;
-    if (!unitChanges && !equivalenceChanges) {
+    if (!unitChanges && !equivalenceChanges && !nameChanges) {
       return ingredient;
     }
     if (!unitChanges) {
       return this.prisma.ingredient.update({
         where: { id },
-        data: { gramsPerTablespoon: newEquivalence },
+        data: {
+          ...(nameChanges ? { name: newName } : {}),
+          ...(equivalenceChanges ? { gramsPerTablespoon: newEquivalence } : {}),
+        },
       });
     }
 
@@ -226,7 +267,11 @@ export class IngredientsService {
       }
       return tx.ingredient.update({
         where: { id },
-        data: { defaultUnit: newUnit, gramsPerTablespoon: newEquivalence },
+        data: {
+          ...(nameChanges ? { name: newName } : {}),
+          defaultUnit: newUnit,
+          gramsPerTablespoon: newEquivalence,
+        },
       });
     });
   }
