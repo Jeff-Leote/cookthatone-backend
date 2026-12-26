@@ -1,13 +1,20 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ConflictException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { MealSlot, Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { EmailService } from '../../email/services/email.service';
+import { RecipesService } from '../../recipes/services/recipes.service';
+import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import { CalendarService } from './calendar.service';
 
 describe('CalendarService', () => {
   let service: CalendarService;
   let emailService: { sendInsufficientStockEmail: jest.Mock };
+  let recipesService: { ensureOwnedRecipe: jest.Mock };
   let prisma: {
     calendarEntry: {
       findMany: jest.Mock;
@@ -77,12 +84,14 @@ describe('CalendarService', () => {
     );
 
     emailService = { sendInsufficientStockEmail: jest.fn() };
+    recipesService = { ensureOwnedRecipe: jest.fn().mockResolvedValue({}) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CalendarService,
         { provide: PrismaService, useValue: prisma },
         { provide: EmailService, useValue: emailService },
+        { provide: RecipesService, useValue: recipesService },
       ],
     }).compile();
 
@@ -483,6 +492,144 @@ describe('CalendarService', () => {
     expect(prisma.stock.update).toHaveBeenCalledWith({
       where: { id: 'stock-1' },
       data: { quantity: 490 },
+    });
+  });
+
+  describe('appartenance des recettes', () => {
+    const createDto = {
+      recipeId: 'recipe-1',
+      plannedDate: ownedEntry.plannedDate,
+      mealSlot: MealSlot.MIDI,
+      servings: 2,
+    };
+
+    it('vérifie la recette planifiée avant de créer une entrée', async () => {
+      prisma.calendarEntry.create.mockResolvedValue(ownedEntry);
+
+      await service.create('user-1', createDto);
+
+      expect(recipesService.ensureOwnedRecipe).toHaveBeenCalledWith(
+        'user-1',
+        'recipe-1',
+      );
+    });
+
+    it("refuse une recette d'un autre utilisateur à la création (403), sans écriture", async () => {
+      recipesService.ensureOwnedRecipe.mockRejectedValue(
+        new ForbiddenException(ACCESS_DENIED_MESSAGE),
+      );
+
+      await expect(service.create('user-1', createDto)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(prisma.calendarEntry.create).not.toHaveBeenCalled();
+    });
+
+    it('refuse une recette introuvable à la création (404), sans écriture', async () => {
+      recipesService.ensureOwnedRecipe.mockRejectedValue(
+        new NotFoundException('Recette introuvable'),
+      );
+
+      await expect(service.create('user-1', createDto)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(prisma.calendarEntry.create).not.toHaveBeenCalled();
+    });
+
+    it('vérifie la recette de remplacement à la validation', async () => {
+      prisma.calendarEntry.findUnique.mockResolvedValue(ownedEntry);
+      prisma.calendarEntry.update.mockResolvedValue({
+        ...ownedEntry,
+        recipe: { id: 'recipe-1', title: 'Recette' },
+        actualRecipe: { id: 'recipe-2', title: 'Autre' },
+      });
+
+      await service.validate('user-1', 'entry-1', {
+        done: true,
+        actualRecipeId: 'recipe-2',
+      });
+
+      expect(recipesService.ensureOwnedRecipe).toHaveBeenCalledWith(
+        'user-1',
+        'recipe-2',
+      );
+    });
+
+    it("refuse une recette d'un autre utilisateur à la validation (403), avant tout accès au stock", async () => {
+      prisma.calendarEntry.findUnique.mockResolvedValue(ownedEntry);
+      recipesService.ensureOwnedRecipe.mockRejectedValue(
+        new ForbiddenException(ACCESS_DENIED_MESSAGE),
+      );
+
+      await expect(
+        service.validate('user-1', 'entry-1', {
+          done: true,
+          actualRecipeId: 'recipe-2',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.calendarEntryConsumption.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.delete).not.toHaveBeenCalled();
+      expect(prisma.calendarEntry.update).not.toHaveBeenCalled();
+      expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
+    });
+
+    it('ne contrôle pas de recette quand on dévalide un repas', async () => {
+      prisma.calendarEntry.findUnique.mockResolvedValue({
+        ...ownedEntry,
+        done: true,
+        actualRecipeId: 'recipe-1',
+      });
+      prisma.calendarEntry.update.mockResolvedValue({
+        ...ownedEntry,
+        recipe: { id: 'recipe-1', title: 'Recette' },
+        actualRecipe: null,
+      });
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(recipesService.ensureOwnedRecipe).not.toHaveBeenCalled();
+    });
+
+    it('move() ne renvoie que l’identifiant et le titre des recettes', async () => {
+      prisma.calendarEntry.findUnique.mockResolvedValue(ownedEntry);
+      prisma.calendarEntry.update.mockResolvedValue(ownedEntry);
+
+      await service.move('user-1', 'entry-1', {
+        plannedDate: new Date('2026-07-07'),
+        mealSlot: MealSlot.SOIR,
+      });
+
+      expect(prisma.calendarEntry.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          include: {
+            recipe: { select: { id: true, title: true } },
+            actualRecipe: { select: { id: true, title: true } },
+          },
+        }),
+      );
+    });
+
+    it('ne renvoie que l’identifiant et le titre des recettes', async () => {
+      prisma.calendarEntry.findMany.mockResolvedValue([]);
+
+      await service.findRange(
+        'user-1',
+        new Date('2026-07-01'),
+        new Date('2026-07-31'),
+      );
+
+      expect(prisma.calendarEntry.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          include: {
+            recipe: { select: { id: true, title: true } },
+            actualRecipe: { select: { id: true, title: true } },
+          },
+        }),
+      );
     });
   });
 });

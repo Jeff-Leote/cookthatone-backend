@@ -77,8 +77,14 @@ export class ShoppingService {
       );
     }
 
+    // Défense en profondeur : une entrée dont la recette n'est pas à
+    // l'utilisateur n'est jamais lue.
     const entries = await this.prisma.calendarEntry.findMany({
-      where: { userId, plannedDate: { gte: periodStart, lte: periodEnd } },
+      where: {
+        userId,
+        recipe: { userId },
+        plannedDate: { gte: periodStart, lte: periodEnd },
+      },
       include: { recipe: { include: { recipeIngredients: true } } },
     });
 
@@ -161,7 +167,7 @@ export class ShoppingService {
         where: { userId, ingredientId: { in: ingredientIds } },
       }),
       this.prisma.ingredient.findMany({
-        where: { id: { in: ingredientIds } },
+        where: { id: { in: ingredientIds }, userId },
       }),
     ]);
     const unitByIngredient = new Map(
@@ -176,6 +182,15 @@ export class ShoppingService {
         ingredient.gramsPerTablespoon,
       ]),
     );
+    // Un ingrédient absent du catalogue de l'utilisateur est refusé comme
+    // ailleurs (recettes, stock), sans citer de nom.
+    const referenceUnitOf = (ingredientId: string): Unit => {
+      const unit = unitByIngredient.get(ingredientId);
+      if (!unit) {
+        throw new NotFoundException('Ingrédient introuvable');
+      }
+      return unit;
+    };
     const hint = (a: Unit, b: Unit) =>
       isMassVolumePair(a, b)
         ? " (renseigne l'équivalence de l'ingrédient dans le catalogue)"
@@ -198,7 +213,7 @@ export class ShoppingService {
       // choisi pour ce repas précis.
       const ratio = entry.servings / entry.recipe.servings;
       for (const line of entry.recipe.recipeIngredients) {
-        const referenceUnit = unitByIngredient.get(line.ingredientId)!;
+        const referenceUnit = referenceUnitOf(line.ingredientId);
         const converted = convertQuantity(
           line.quantity * ratio,
           line.unit,
@@ -220,7 +235,7 @@ export class ShoppingService {
 
     const remainingStock = new Map<string, number>();
     for (const stock of stockEntries) {
-      const referenceUnit = unitByIngredient.get(stock.ingredientId)!;
+      const referenceUnit = referenceUnitOf(stock.ingredientId);
       const converted = convertQuantity(
         stock.quantity,
         stock.unit,
@@ -264,7 +279,7 @@ export class ShoppingService {
             ingredientId,
             quantityNeeded,
             quantityInStock,
-            unit: unitByIngredient.get(ingredientId)!,
+            unit: referenceUnitOf(ingredientId),
           });
         }
       }

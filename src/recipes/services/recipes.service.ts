@@ -301,7 +301,9 @@ export class RecipesService {
     }
   }
 
-  private async ensureOwnedRecipe(userId: string, id: string) {
+  // Publique : les autres modules (calendrier) qui reçoivent un identifiant de
+  // recette passent par ce contrôle plutôt que de lire la table des recettes.
+  async ensureOwnedRecipe(userId: string, id: string) {
     const recipe = await this.prisma.recipe.findUnique({ where: { id } });
     if (!recipe) {
       throw new NotFoundException('Recette introuvable');
