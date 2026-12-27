@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import {
   ConflictException,
   ForbiddenException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { MealSlot, Prisma, Unit } from '@prisma/client';
@@ -43,7 +44,7 @@ describe('CalendarService', () => {
     stock: {
       findUnique: jest.Mock;
       update: jest.Mock;
-      upsert: jest.Mock;
+      create: jest.Mock;
       delete: jest.Mock;
     };
     user: { findUnique: jest.Mock };
@@ -60,6 +61,14 @@ describe('CalendarService', () => {
     servings: 2,
     done: false,
     actualRecipeId: null,
+  };
+
+  // Ingrédient joint aux consommations lues (équivalence et unité actuelle).
+  const flour = {
+    id: 'ingredient-1',
+    name: 'Farine',
+    defaultUnit: Unit.G,
+    gramsPerTablespoon: null,
   };
 
   beforeEach(async () => {
@@ -81,7 +90,7 @@ describe('CalendarService', () => {
       stock: {
         findUnique: jest.fn().mockResolvedValue(null),
         update: jest.fn().mockResolvedValue({}),
-        upsert: jest.fn().mockResolvedValue({}),
+        create: jest.fn().mockResolvedValue({}),
         delete: jest.fn().mockResolvedValue({}),
       },
       user: { findUnique: jest.fn().mockResolvedValue(null) },
@@ -454,22 +463,30 @@ describe('CalendarService', () => {
         ingredientId: 'ingredient-1',
         quantity: 200,
         unit: Unit.G,
+        ingredient: flour,
       },
     ]);
+    prisma.stock.findUnique.mockResolvedValue({
+      id: 'stock-1',
+      ingredientId: 'ingredient-1',
+      quantity: 300,
+      unit: Unit.G,
+    });
 
     await service.validate('user-1', 'entry-1', { done: false });
 
-    expect(prisma.stock.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: {
-          userId_ingredientId: {
-            userId: 'user-1',
-            ingredientId: 'ingredient-1',
-          },
+    expect(prisma.stock.findUnique).toHaveBeenCalledWith({
+      where: {
+        userId_ingredientId: {
+          userId: 'user-1',
+          ingredientId: 'ingredient-1',
         },
-        update: { quantity: { increment: 200 } },
-      }),
-    );
+      },
+    });
+    expect(prisma.stock.update).toHaveBeenCalledWith({
+      where: { id: 'stock-1' },
+      data: { quantity: 500 },
+    });
     expect(prisma.calendarEntryConsumption.deleteMany).toHaveBeenCalledWith({
       where: { calendarEntryId: 'entry-1' },
     });
@@ -585,7 +602,7 @@ describe('CalendarService', () => {
 
       expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(prisma.calendarEntryConsumption.deleteMany).not.toHaveBeenCalled();
-      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
       expect(prisma.stock.update).not.toHaveBeenCalled();
       expect(prisma.stock.delete).not.toHaveBeenCalled();
       expect(prisma.calendarEntry.update).not.toHaveBeenCalled();
@@ -685,21 +702,33 @@ describe('CalendarService', () => {
       });
 
       expect(result).toBe(entryWithRecipes);
-      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
       expect(prisma.stock.update).not.toHaveBeenCalled();
     });
 
     it('restitue chaque consommation lue après le verrou, une seule fois', async () => {
       prisma.calendarEntryConsumption.findMany.mockResolvedValue([
-        { ingredientId: 'ingredient-1', quantity: 200, unit: Unit.G },
+        {
+          ingredientId: 'ingredient-1',
+          quantity: 200,
+          unit: Unit.G,
+          ingredient: flour,
+        },
       ]);
+      prisma.stock.findUnique.mockResolvedValue({
+        id: 'stock-1',
+        ingredientId: 'ingredient-1',
+        quantity: 300,
+        unit: Unit.G,
+      });
 
       await service.validate('user-1', 'entry-1', { done: false });
 
-      expect(prisma.stock.upsert).toHaveBeenCalledTimes(1);
-      expect(prisma.stock.upsert).toHaveBeenCalledWith(
-        expect.objectContaining({ update: { quantity: { increment: 200 } } }),
-      );
+      expect(prisma.stock.update).toHaveBeenCalledTimes(1);
+      expect(prisma.stock.update).toHaveBeenCalledWith({
+        where: { id: 'stock-1' },
+        data: { quantity: 500 },
+      });
       expect(prisma.calendarEntryConsumption.deleteMany).toHaveBeenCalledTimes(
         1,
       );
@@ -733,7 +762,7 @@ describe('CalendarService', () => {
       ).rejects.toThrow(
         new NotFoundException('Repas introuvable dans le calendrier'),
       );
-      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
     });
 
     it('ne déguise pas une autre erreur de base en conflit', async () => {
@@ -804,16 +833,10 @@ describe('CalendarService', () => {
 
       beforeEach(() => {
         accesses = [];
-        prisma.stock.upsert.mockImplementation((args: StockArgs) => {
-          accesses.push(
-            `restitue ${args.where.userId_ingredientId.ingredientId}`,
-          );
-          return Promise.resolve({});
-        });
+        // Chaque restitution ou consommation commence par lire la ligne de stock
+        // de son ingrédient : c'est cette lecture qui date l'accès.
         prisma.stock.findUnique.mockImplementation((args: StockArgs) => {
-          accesses.push(
-            `consomme ${args.where.userId_ingredientId.ingredientId}`,
-          );
+          accesses.push(args.where.userId_ingredientId.ingredientId);
           return Promise.resolve(null);
         });
       });
@@ -828,6 +851,7 @@ describe('CalendarService', () => {
         ingredientId,
         quantity: 10,
         unit: Unit.G,
+        ingredient: { ...flour, id: ingredientId, name: ingredientId },
       });
 
       it('restitue et consomme par identifiant d’ingrédient croissant, quel que soit l’ordre de lecture', async () => {
@@ -843,13 +867,8 @@ describe('CalendarService', () => {
 
         await service.validate('user-1', 'entry-1', { done: true });
 
-        expect(accesses).toEqual([
-          'restitue ing-a',
-          'consomme ing-a',
-          'consomme ing-b',
-          'restitue ing-c',
-          'consomme ing-d',
-        ]);
+        // a : restitué puis consommé ; b : consommé ; c : restitué ; d : consommé.
+        expect(accesses).toEqual(['ing-a', 'ing-a', 'ing-b', 'ing-c', 'ing-d']);
       });
 
       it('dévalide en restituant par identifiant croissant', async () => {
@@ -861,11 +880,7 @@ describe('CalendarService', () => {
 
         await service.validate('user-1', 'entry-1', { done: false });
 
-        expect(accesses).toEqual([
-          'restitue ing-a',
-          'restitue ing-b',
-          'restitue ing-c',
-        ]);
+        expect(accesses).toEqual(['ing-a', 'ing-b', 'ing-c']);
       });
 
       it('valide en consommant par identifiant croissant', async () => {
@@ -877,11 +892,7 @@ describe('CalendarService', () => {
 
         await service.validate('user-1', 'entry-1', { done: true });
 
-        expect(accesses).toEqual([
-          'consomme ing-a',
-          'consomme ing-b',
-          'consomme ing-c',
-        ]);
+        expect(accesses).toEqual(['ing-a', 'ing-b', 'ing-c']);
       });
 
       it('efface l’ancien historique avant de consommer (une seule consommation par ingrédient)', async () => {
@@ -920,6 +931,7 @@ describe('CalendarService', () => {
         ingredientId: 'ing-b',
         quantity: 10,
         unit: Unit.G,
+        ingredient: { ...flour, id: 'ing-b', name: 'Sucre' },
       };
       // Journal commun : l'ordre exact des accès, du verrou de l'entrée aux
       // lignes de stock.
@@ -950,8 +962,8 @@ describe('CalendarService', () => {
           [consumption],
         );
         prisma.recipeIngredient.findMany.mockResolvedValue([recipeLine]);
-        prisma.stock.upsert = record('stock ing-b', {});
-        prisma.stock.findUnique = record('stock ing-a', null);
+        prisma.stock.create = record('écriture stock', {});
+        prisma.stock.findUnique = record('lecture stock', null);
       });
 
       it('prend le verrou après celui de l’entrée et avant toute lecture ou écriture de stock', async () => {
@@ -962,8 +974,9 @@ describe('CalendarService', () => {
           'entrée',
           'verrou utilisateur',
           'lecture historique',
-          'stock ing-a',
-          'stock ing-b',
+          'lecture stock',
+          'lecture stock',
+          'écriture stock',
         ]);
       });
 
@@ -1039,7 +1052,7 @@ describe('CalendarService', () => {
         ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
 
         expect(prisma.calendarEntryConsumption.findMany).not.toHaveBeenCalled();
-        expect(prisma.stock.upsert).not.toHaveBeenCalled();
+        expect(prisma.stock.create).not.toHaveBeenCalled();
         expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
       });
     });
@@ -1110,7 +1123,7 @@ describe('CalendarService', () => {
 
       expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(prisma.calendarEntry.update).not.toHaveBeenCalled();
-      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
       expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
     });
 
@@ -1125,7 +1138,7 @@ describe('CalendarService', () => {
       await expect(attempt).rejects.toBeInstanceOf(StockBusyException);
       await expect(attempt).rejects.toThrow(STOCK_BUSY_MESSAGE);
       expect(prisma.calendarEntryConsumption.findMany).not.toHaveBeenCalled();
-      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
       expect(prisma.stock.update).not.toHaveBeenCalled();
       expect(prisma.stock.delete).not.toHaveBeenCalled();
       expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
@@ -1139,7 +1152,7 @@ describe('CalendarService', () => {
       ).rejects.toBeInstanceOf(StockBusyException);
 
       expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
-      expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
     });
 
     it('libère la file après un échec : la demande suivante passe', async () => {
@@ -1154,6 +1167,289 @@ describe('CalendarService', () => {
         service.validate('user-1', 'entry-1', { done: true }),
       ).resolves.toBe(entryWithRecipes);
       expect(queue.trackedUsers).toBe(0);
+    });
+  });
+
+  // #147 : l'unité de l'ingrédient a pu changer entre la validation et la
+  // dévalidation (le stock est converti, pas l'historique des consommations) :
+  // la restitution convertit toujours vers l'unité de la ligne de stock.
+  describe('restitution après un changement d’unité (#147)', () => {
+    const entryWithRecipes = {
+      ...ownedEntry,
+      recipe: { id: 'recipe-1', title: 'Recette' },
+      actualRecipe: null,
+    };
+    const consumed = (
+      quantity: number,
+      unit: Unit,
+      ingredient: Record<string, unknown> = {},
+    ) => [
+      {
+        calendarEntryId: 'entry-1',
+        ingredientId: 'ingredient-1',
+        quantity,
+        unit,
+        ingredient: { ...flour, ...ingredient },
+      },
+    ];
+    const stockRow = (quantity: number, unit: Unit) => ({
+      id: 'stock-1',
+      ingredientId: 'ingredient-1',
+      quantity,
+      unit,
+    });
+    let warn: jest.SpyInstance<
+      void,
+      [message: unknown, ...optionalParams: unknown[]]
+    >;
+
+    beforeEach(() => {
+      prisma.calendarEntry.findUnique.mockResolvedValue({
+        ...ownedEntry,
+        done: true,
+        actualRecipeId: 'recipe-1',
+      });
+      prisma.calendarEntry.update.mockResolvedValue(entryWithRecipes);
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    });
+
+    afterEach(() => {
+      warn.mockRestore();
+    });
+
+    it('rend 0,2 kg (et non 200) à un stock passé de g à kg depuis la validation', async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(200, Unit.G, { defaultUnit: Unit.KG }),
+      );
+      prisma.stock.findUnique.mockResolvedValue(stockRow(0.3, Unit.KG));
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(prisma.stock.update).toHaveBeenCalledWith({
+        where: { id: 'stock-1' },
+        data: { quantity: 0.5 },
+      });
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('rend 200 g à un stock passé de kg à g (consommation de 0,2 kg)', async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(0.2, Unit.KG),
+      );
+      prisma.stock.findUnique.mockResolvedValue(stockRow(300, Unit.G));
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(prisma.stock.update).toHaveBeenCalledWith({
+        where: { id: 'stock-1' },
+        data: { quantity: 500 },
+      });
+    });
+
+    it("convertit d'une masse vers un volume avec l'équivalence de l'ingrédient", async () => {
+      // 30 g la cuillère à soupe de 15 ml : 2 g par ml, donc 150 g = 75 ml.
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(150, Unit.G, {
+          defaultUnit: Unit.ML,
+          gramsPerTablespoon: 30,
+        }),
+      );
+      prisma.stock.findUnique.mockResolvedValue(stockRow(25, Unit.ML));
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(prisma.stock.update).toHaveBeenCalledWith({
+        where: { id: 'stock-1' },
+        data: { quantity: 100 },
+      });
+    });
+
+    it("arrondit à trois décimales comme le reste de l'application", async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(0.2, Unit.G),
+      );
+      prisma.stock.findUnique.mockResolvedValue(stockRow(0.1, Unit.G));
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      // 0,1 + 0,2 vaut 0,30000000000000004 en flottant.
+      expect(prisma.stock.update).toHaveBeenCalledWith({
+        where: { id: 'stock-1' },
+        data: { quantity: 0.3 },
+      });
+    });
+
+    it("recrée la ligne de stock manquante dans l'unité actuelle de l'ingrédient, quantité convertie", async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(200, Unit.G, { defaultUnit: Unit.KG }),
+      );
+      prisma.stock.findUnique.mockResolvedValue(null);
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(prisma.stock.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-1',
+          ingredientId: 'ingredient-1',
+          quantity: 0.2,
+          unit: Unit.KG,
+        },
+      });
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+    });
+
+    it("recrée la ligne manquante telle quelle quand l'unité n'a pas changé", async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(200, Unit.G),
+      );
+      prisma.stock.findUnique.mockResolvedValue(null);
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(prisma.stock.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-1',
+          ingredientId: 'ingredient-1',
+          quantity: 200,
+          unit: Unit.G,
+        },
+      });
+    });
+
+    it('ne rend rien et avertit quand les unités sont incompatibles (stock existant), sans erreur', async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(200, Unit.G),
+      );
+      prisma.stock.findUnique.mockResolvedValue(stockRow(3, Unit.PIECE));
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: false }),
+      ).resolves.toBe(entryWithRecipes);
+
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      expect(message).toContain('Unités incompatibles');
+      expect(message).not.toContain('user-1');
+      expect(prisma.calendarEntryConsumption.deleteMany).toHaveBeenCalled();
+    });
+
+    it("recrée la ligne dans l'unité de la consommation, avec un avertissement, quand l'unité actuelle de l'ingrédient est incompatible (stock absent)", async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(200, Unit.G, { defaultUnit: Unit.PIECE }),
+      );
+      prisma.stock.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: false }),
+      ).resolves.toBe(entryWithRecipes);
+
+      // Rien n'est perdu : l'historique est effacé, la quantité revient telle quelle.
+      expect(prisma.stock.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-1',
+          ingredientId: 'ingredient-1',
+          quantity: 200,
+          unit: Unit.G,
+        },
+      });
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      expect(message).toContain('Unités incompatibles');
+      expect(message).not.toContain('user-1');
+    });
+
+    it("n'écrit rien et avertit quand la quantité convertie s'arrondit à zéro", async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(0.4, Unit.G),
+      );
+      prisma.stock.findUnique.mockResolvedValue(stockRow(1, Unit.KG));
+
+      await service.validate('user-1', 'entry-1', { done: false });
+
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it("n'écrit rien et avertit quand une équivalence minuscule rend le résultat infini", async () => {
+      // Masse vers volume : 1e10 g divisés par 1e-300 g/ml dépassent le plus
+      // grand nombre représentable.
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(1e10, Unit.G, {
+          defaultUnit: Unit.ML,
+          gramsPerTablespoon: 1e-300,
+        }),
+      );
+      prisma.stock.findUnique.mockResolvedValue(stockRow(25, Unit.ML));
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: false }),
+      ).resolves.toBe(entryWithRecipes);
+
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it("n'écrit rien et avertit quand une quantité énorme rend le résultat infini (stock absent)", async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(Number.MAX_VALUE, Unit.KG),
+      );
+      prisma.stock.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.validate('user-1', 'entry-1', { done: false }),
+      ).resolves.toBe(entryWithRecipes);
+
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it('restitue dans la bonne unité en revalidant avec une autre recette (moveStock)', async () => {
+      prisma.calendarEntryConsumption.findMany.mockResolvedValue(
+        consumed(200, Unit.G, { defaultUnit: Unit.KG }),
+      );
+      prisma.recipeIngredient.findMany.mockResolvedValue([
+        {
+          ingredientId: 'ingredient-1',
+          quantity: 100,
+          unit: Unit.G,
+          ingredient: { ...flour, defaultUnit: Unit.KG },
+        },
+      ]);
+      // Première lecture : restitution ; seconde : consommation de la nouvelle
+      // recette, sur le stock déjà restitué.
+      prisma.stock.findUnique
+        .mockResolvedValueOnce(stockRow(0.3, Unit.KG))
+        .mockResolvedValueOnce(stockRow(0.5, Unit.KG));
+
+      await service.validate('user-1', 'entry-1', {
+        done: true,
+        actualRecipeId: 'recipe-2',
+      });
+
+      expect(prisma.stock.update).toHaveBeenNthCalledWith(1, {
+        where: { id: 'stock-1' },
+        data: { quantity: 0.5 },
+      });
+      const second = prisma.stock.update.mock.calls[1] as [
+        { data: { quantity: number } },
+      ];
+      expect(second[0].data.quantity).toBeCloseTo(0.4, 10);
+      expect(prisma.calendarEntryConsumption.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: {
+            calendarEntryId: 'entry-1',
+            ingredientId: 'ingredient-1',
+            quantity: 0.1,
+            unit: Unit.KG,
+          },
+        }),
+      );
     });
   });
 });
