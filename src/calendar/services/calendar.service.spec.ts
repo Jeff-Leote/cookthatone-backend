@@ -33,6 +33,7 @@ describe('CalendarService', () => {
       create: jest.Mock;
       update: jest.Mock;
       delete: jest.Mock;
+      deleteMany: jest.Mock;
     };
     calendarEntryConsumption: {
       findMany: jest.Mock;
@@ -79,6 +80,7 @@ describe('CalendarService', () => {
         create: jest.fn(),
         update: jest.fn(),
         delete: jest.fn(),
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       calendarEntryConsumption: {
         findMany: jest.fn().mockResolvedValue([]),
@@ -1167,6 +1169,448 @@ describe('CalendarService', () => {
         service.validate('user-1', 'entry-1', { done: true }),
       ).resolves.toBe(entryWithRecipes);
       expect(queue.trackedUsers).toBe(0);
+    });
+  });
+
+  // #143 : supprimer un repas déjà validé rend le stock consommé, comme une
+  // dévalidation suivie d'une suppression, avec les garanties de `validate`.
+  describe('suppression d’un repas (#143)', () => {
+    const doneEntry = {
+      ...ownedEntry,
+      done: true,
+      actualRecipeId: 'recipe-1',
+    };
+    const prismaError = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError('erreur', {
+        code,
+        clientVersion: '7.8.0',
+      });
+    const lockTimeout = () =>
+      Object.assign(new Error('canceling statement due to lock timeout'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '55P03', kind: 'postgres' },
+      });
+    const consumption = (
+      ingredientId: string,
+      quantity: number,
+      unit: Unit = Unit.G,
+    ) => ({
+      calendarEntryId: 'entry-1',
+      ingredientId,
+      quantity,
+      unit,
+      ingredient: { ...flour, id: ingredientId, name: `Nom ${ingredientId}` },
+    });
+    const stockRow = (ingredientId: string, quantity: number, unit: Unit) => ({
+      id: `stock-${ingredientId}`,
+      ingredientId,
+      quantity,
+      unit,
+    });
+    // Journal commun : l'ordre exact des accès, de l'entrée à sa suppression.
+    let journal: string[];
+    const record = (label: string, result: unknown) =>
+      jest.fn().mockImplementation(() => {
+        journal.push(label);
+        return Promise.resolve(result);
+      });
+    let warn: jest.SpyInstance<
+      void,
+      [message: unknown, ...optionalParams: unknown[]]
+    >;
+
+    beforeEach(() => {
+      journal = [];
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      prisma.calendarEntry.findUnique.mockResolvedValue(doneEntry);
+      prisma.calendarEntry.update = record('entrée', doneEntry);
+      prisma.calendarEntry.delete = record('suppression entrée', doneEntry);
+      prisma.calendarEntryConsumption.findMany = record('lecture historique', [
+        consumption('ing-a', 200),
+      ]);
+      prisma.calendarEntryConsumption.deleteMany = record(
+        'effacement historique',
+        { count: 1 },
+      );
+      prisma.stock.findUnique = record(
+        'lecture stock',
+        stockRow('ing-a', 300, Unit.G),
+      );
+      prisma.stock.update = record('écriture stock', {});
+      prisma.$queryRaw = jest.fn().mockImplementation((parts: string[]) => {
+        journal.push(
+          parts.join('?').includes('set_config')
+            ? 'délai de verrou'
+            : 'verrou utilisateur',
+        );
+        return Promise.resolve([]);
+      });
+    });
+
+    afterEach(() => {
+      warn.mockRestore();
+    });
+
+    describe('repas validé', () => {
+      it('rend le stock, puis supprime l’entrée : verrou de l’entrée, verrou de stock, restitution, suppression', async () => {
+        await expect(service.remove('user-1', 'entry-1')).resolves.toBe(
+          undefined,
+        );
+
+        expect(journal).toEqual([
+          'délai de verrou',
+          'entrée',
+          'verrou utilisateur',
+          'lecture historique',
+          'effacement historique',
+          'lecture stock',
+          'écriture stock',
+          'suppression entrée',
+        ]);
+        expect(prisma.stock.update).toHaveBeenCalledWith({
+          where: { id: 'stock-ing-a' },
+          data: { quantity: 500 },
+        });
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(prisma.calendarEntry.deleteMany).not.toHaveBeenCalled();
+      });
+
+      it('écrit l’entrée avec son identifiant ET celui de l’utilisateur du jeton', async () => {
+        await service.remove('user-1', 'entry-1');
+
+        expect(prisma.calendarEntry.update).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { id: 'entry-1', userId: 'user-1' },
+          }),
+        );
+        expect(prisma.calendarEntry.delete).toHaveBeenCalledWith({
+          where: { id: 'entry-1', userId: 'user-1' },
+        });
+        const values = (prisma.$queryRaw.mock.calls[1] as unknown[]).slice(1);
+        expect(String(values[0])).toContain('user-1');
+      });
+
+      it('restitue chaque consommation par identifiant d’ingrédient croissant', async () => {
+        prisma.calendarEntryConsumption.findMany = record(
+          'lecture historique',
+          [
+            consumption('ing-c', 30),
+            consumption('ing-a', 10),
+            consumption('ing-b', 20),
+          ],
+        );
+        prisma.stock.findUnique = jest
+          .fn()
+          .mockImplementation(
+            (args: {
+              where: { userId_ingredientId: { ingredientId: string } };
+            }) =>
+              Promise.resolve(
+                stockRow(
+                  args.where.userId_ingredientId.ingredientId,
+                  100,
+                  Unit.G,
+                ),
+              ),
+          );
+
+        await service.remove('user-1', 'entry-1');
+
+        const calls = prisma.stock.update.mock.calls as [
+          { where: { id: string } },
+        ][];
+        const restored = calls.map(([args]) => args.where.id);
+        expect(restored).toEqual(['stock-ing-a', 'stock-ing-b', 'stock-ing-c']);
+      });
+
+      it('rend dans l’unité du stock après un changement d’unité (0,2 kg et non 200)', async () => {
+        prisma.stock.findUnique = record(
+          'lecture stock',
+          stockRow('ing-a', 0.3, Unit.KG),
+        );
+
+        await service.remove('user-1', 'entry-1');
+
+        expect(prisma.stock.update).toHaveBeenCalledWith({
+          where: { id: 'stock-ing-a' },
+          data: { quantity: 0.5 },
+        });
+        expect(prisma.calendarEntry.delete).toHaveBeenCalled();
+      });
+
+      it('recrée la ligne de stock disparue', async () => {
+        prisma.stock.findUnique = record('lecture stock', null);
+        prisma.stock.create = record('création stock', {});
+
+        await service.remove('user-1', 'entry-1');
+
+        expect(prisma.stock.create).toHaveBeenCalledWith({
+          data: {
+            userId: 'user-1',
+            ingredientId: 'ing-a',
+            quantity: 200,
+            unit: Unit.G,
+          },
+        });
+        expect(journal.at(-1)).toBe('suppression entrée');
+      });
+
+      it('unités incompatibles : avertissement, stock intact, repas tout de même supprimé', async () => {
+        prisma.stock.findUnique = record(
+          'lecture stock',
+          stockRow('ing-a', 3, Unit.PIECE),
+        );
+
+        await expect(service.remove('user-1', 'entry-1')).resolves.toBe(
+          undefined,
+        );
+
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+        expect(prisma.stock.create).not.toHaveBeenCalled();
+        expect(prisma.calendarEntry.delete).toHaveBeenCalled();
+      });
+
+      it('repas validé sans consommation : rien à rendre, repas supprimé', async () => {
+        prisma.calendarEntryConsumption.findMany = record(
+          'lecture historique',
+          [],
+        );
+
+        await service.remove('user-1', 'entry-1');
+
+        expect(prisma.stock.findUnique).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+        expect(prisma.stock.create).not.toHaveBeenCalled();
+        expect(prisma.calendarEntry.delete).toHaveBeenCalledTimes(1);
+      });
+
+      it('ne consomme jamais de stock (aucune lecture de recette)', async () => {
+        await service.remove('user-1', 'entry-1');
+
+        expect(prisma.recipe.findUnique).not.toHaveBeenCalled();
+        expect(prisma.recipeIngredient.findMany).not.toHaveBeenCalled();
+        expect(prisma.calendarEntryConsumption.upsert).not.toHaveBeenCalled();
+        expect(emailService.sendInsufficientStockEmail).not.toHaveBeenCalled();
+      });
+
+      it('passe par la file de l’utilisateur du jeton, une fois l’appartenance vérifiée', async () => {
+        const run = jest.spyOn(queue, 'run');
+
+        await service.remove('user-1', 'entry-1');
+
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(run).toHaveBeenCalledWith('user-1', expect.any(Function));
+        expect(
+          prisma.calendarEntry.findUnique.mock.invocationCallOrder[0],
+        ).toBeLessThan(run.mock.invocationCallOrder[0]);
+        expect(queue.trackedUsers).toBe(0);
+      });
+
+      it('refuse tout de suite quand la file est pleine : aucune transaction, aucune écriture', async () => {
+        jest
+          .spyOn(queue, 'run')
+          .mockRejectedValue(new StockQueueFullException());
+
+        await expect(
+          service.remove('user-1', 'entry-1'),
+        ).rejects.toBeInstanceOf(StockQueueFullException);
+
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.calendarEntry.delete).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+      });
+
+      it('répond 404 si le repas a disparu avant le verrou de l’entrée : ni verrou de stock, ni écriture', async () => {
+        prisma.calendarEntry.update = jest
+          .fn()
+          .mockRejectedValue(prismaError('P2025'));
+
+        await expect(
+          service.remove('user-1', 'entry-1'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+
+        expect(journal).toEqual(['délai de verrou']);
+        expect(prisma.calendarEntry.delete).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['verrou de l’entrée non obtenu à temps', 'entrée'],
+        ['verrou de stock non obtenu à temps', 'verrou utilisateur'],
+      ])('%s : 503, rien n’est supprimé ni rendu', async (_name, step) => {
+        if (step === 'entrée') {
+          prisma.calendarEntry.update = jest
+            .fn()
+            .mockRejectedValue(lockTimeout());
+        } else {
+          prisma.$queryRaw
+            .mockResolvedValueOnce([])
+            .mockRejectedValue(lockTimeout());
+        }
+
+        const attempt = service.remove('user-1', 'entry-1');
+
+        await expect(attempt).rejects.toBeInstanceOf(StockBusyException);
+        await expect(attempt).rejects.toThrow(STOCK_BUSY_MESSAGE);
+        expect(prisma.calendarEntry.delete).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+      });
+
+      it('interblocage : 409 en français, le repas n’est pas supprimé', async () => {
+        prisma.calendarEntry.update = jest.fn().mockRejectedValue(
+          Object.assign(new Error('deadlock detected'), {
+            name: 'DriverAdapterError',
+            cause: { originalCode: '40P01', kind: 'postgres' },
+          }),
+        );
+
+        await expect(service.remove('user-1', 'entry-1')).rejects.toThrow(
+          new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+        );
+
+        expect(prisma.calendarEntry.delete).not.toHaveBeenCalled();
+      });
+
+      it('ligne de stock disparue pendant la restitution : 409, le repas n’est pas supprimé', async () => {
+        prisma.stock.update = jest.fn().mockRejectedValue(prismaError('P2025'));
+
+        await expect(service.remove('user-1', 'entry-1')).rejects.toThrow(
+          new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+        );
+
+        expect(prisma.calendarEntry.delete).not.toHaveBeenCalled();
+      });
+
+      it('ne déguise pas une autre erreur de base en conflit', async () => {
+        const failure = new Error('connexion perdue');
+        prisma.calendarEntry.delete = jest.fn().mockRejectedValue(failure);
+
+        await expect(service.remove('user-1', 'entry-1')).rejects.toBe(failure);
+      });
+
+      it('libère la file après un échec : la demande suivante passe', async () => {
+        prisma.calendarEntry.update = jest
+          .fn()
+          .mockRejectedValueOnce(lockTimeout())
+          .mockResolvedValue(doneEntry);
+
+        await expect(
+          service.remove('user-1', 'entry-1'),
+        ).rejects.toBeInstanceOf(StockBusyException);
+        await expect(
+          service.remove('user-1', 'entry-1'),
+        ).resolves.toBeUndefined();
+
+        expect(queue.trackedUsers).toBe(0);
+      });
+    });
+
+    describe('repas non validé', () => {
+      beforeEach(() => {
+        prisma.calendarEntry.findUnique.mockResolvedValue(ownedEntry);
+        prisma.calendarEntry.deleteMany = record('suppression simple', {
+          count: 1,
+        });
+      });
+
+      it('supprime sans transaction, sans verrou de stock, sans file et sans toucher au stock', async () => {
+        const run = jest.spyOn(queue, 'run');
+
+        await expect(service.remove('user-1', 'entry-1')).resolves.toBe(
+          undefined,
+        );
+
+        expect(prisma.calendarEntry.deleteMany).toHaveBeenCalledWith({
+          where: { id: 'entry-1', userId: 'user-1', done: false },
+        });
+        expect(journal).toEqual(['suppression simple']);
+        expect(run).not.toHaveBeenCalled();
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.$queryRaw).not.toHaveBeenCalled();
+        expect(prisma.stock.findUnique).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+      });
+
+      it('validation simultanée gagnante : bascule sur le chemin complet et rend le stock', async () => {
+        prisma.calendarEntry.deleteMany = record('suppression simple', {
+          count: 0,
+        });
+
+        await service.remove('user-1', 'entry-1');
+
+        expect(journal).toEqual([
+          'suppression simple',
+          'délai de verrou',
+          'entrée',
+          'verrou utilisateur',
+          'lecture historique',
+          'effacement historique',
+          'lecture stock',
+          'écriture stock',
+          'suppression entrée',
+        ]);
+        expect(prisma.stock.update).toHaveBeenCalledWith({
+          where: { id: 'stock-ing-a' },
+          data: { quantity: 500 },
+        });
+      });
+
+      it('repas supprimé entre-temps par une autre demande : 404, aucun mouvement de stock', async () => {
+        prisma.calendarEntry.deleteMany = record('suppression simple', {
+          count: 0,
+        });
+        prisma.calendarEntry.update = jest
+          .fn()
+          .mockRejectedValue(prismaError('P2025'));
+
+        await expect(
+          service.remove('user-1', 'entry-1'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+
+        expect(prisma.calendarEntry.delete).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('contrôles d’appartenance', () => {
+      it('repas introuvable (par exemple supprimé deux fois) : 404, aucune écriture', async () => {
+        prisma.calendarEntry.findUnique.mockResolvedValue(null);
+
+        await expect(
+          service.remove('user-1', 'entry-1'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+
+        expect(prisma.calendarEntry.deleteMany).not.toHaveBeenCalled();
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['validé', true],
+        ['non validé', false],
+      ])(
+        'repas %s d’un autre utilisateur : 403 sans file ni écriture',
+        async (_name, done) => {
+          const run = jest.spyOn(queue, 'run');
+          prisma.calendarEntry.findUnique.mockResolvedValue({
+            ...ownedEntry,
+            done,
+            userId: 'someone-else',
+          });
+
+          await expect(
+            service.remove('user-1', 'entry-1'),
+          ).rejects.toBeInstanceOf(ForbiddenException);
+
+          expect(run).not.toHaveBeenCalled();
+          expect(prisma.$transaction).not.toHaveBeenCalled();
+          expect(prisma.$queryRaw).not.toHaveBeenCalled();
+          expect(prisma.calendarEntry.deleteMany).not.toHaveBeenCalled();
+          expect(prisma.calendarEntry.delete).not.toHaveBeenCalled();
+          expect(prisma.stock.update).not.toHaveBeenCalled();
+        },
+      );
     });
   });
 

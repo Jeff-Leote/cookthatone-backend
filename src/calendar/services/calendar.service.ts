@@ -39,6 +39,18 @@ const CALENDAR_ENTRY_INCLUDE = {
   actualRecipe: { select: CALENDAR_RECIPE_SELECT },
 } satisfies Prisma.CalendarEntryInclude;
 
+// Repas supprimé entre le contrôle d'appartenance et le verrou de l'entrée :
+// la base ne trouve plus la ligne à écrire, la réponse est un 404 propre.
+function rethrowEntryNotFound(error: unknown): never {
+  if (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    error.code === RECORD_NOT_FOUND
+  ) {
+    throw new NotFoundException('Repas introuvable dans le calendrier');
+  }
+  throw error;
+}
+
 function startOfWeek(date: Date): Date {
   const start = new Date(date);
   const day = start.getDay();
@@ -160,18 +172,7 @@ export class CalendarService {
               },
               include: CALENDAR_ENTRY_INCLUDE,
             })
-            .catch((error: unknown) => {
-              // Repas supprimé entre le contrôle d'appartenance et le verrou.
-              if (
-                error instanceof Prisma.PrismaClientKnownRequestError &&
-                error.code === RECORD_NOT_FOUND
-              ) {
-                throw new NotFoundException(
-                  'Repas introuvable dans le calendrier',
-                );
-              }
-              throw error;
-            });
+            .catch(rethrowEntryNotFound);
 
           // Deuxième verrou, toujours après celui de l'entrée : un autre repas,
           // une liste de courses ou une modification manuelle du même
@@ -449,8 +450,55 @@ export class CalendarService {
   }
 
   async remove(userId: string, id: string) {
-    await this.ensureOwnedEntry(userId, id);
-    await this.prisma.calendarEntry.delete({ where: { id } });
+    const entry = await this.ensureOwnedEntry(userId, id);
+
+    if (!entry.done) {
+      // Chemin simple : un repas non validé n'a aucune consommation, donc ni
+      // verrou de stock ni file. La condition sur `done` est évaluée par la
+      // base une fois le verrou de ligne obtenu : si une validation simultanée
+      // vient de s'enregistrer, rien n'est supprimé et on passe par le chemin
+      // complet, qui rend le stock (sinon il resterait débité sans consommation).
+      // Pas de `limitLockWait` voulu ici : l'attente est bornée par la
+      // transaction de la validation en cours.
+      const { count } = await this.prisma.calendarEntry.deleteMany({
+        where: { id, userId, done: false },
+      });
+      if (count > 0) {
+        return;
+      }
+    }
+
+    // Chemin complet : mêmes garanties que `validate` (verrou de l'entrée, puis
+    // verrou de stock, lignes de stock dans l'ordre des ingrédients).
+    await this.userWrites.run(userId, () =>
+      this.prisma
+        .$transaction(async (tx) => {
+          await limitLockWait(tx);
+
+          // Écriture qui prend le verrou de ligne en premier, comme `validate` :
+          // les consommations lues ensuite sont celles d'un repas que plus
+          // personne ne modifie. Elle équivaut à une dévalidation ; l'entrée est
+          // supprimée dans la même transaction, donc rien de ce qu'elle écrit ne
+          // survit.
+          await tx.calendarEntry
+            .update({
+              where: { id, userId },
+              data: { done: false, actualRecipeId: null, validatedAt: null },
+            })
+            .catch(rethrowEntryNotFound);
+
+          await lockUserStock(tx, userId);
+
+          // Sans recette à consommer : on ne fait que rendre au stock ce que le
+          // repas avait retiré, puis effacer l'historique.
+          await this.moveStock(tx, userId, id, null, entry.servings);
+
+          // Le stock est rendu avant la disparition du repas : sinon la
+          // suppression en cascade des consommations perdrait ce qu'il faut rendre.
+          await tx.calendarEntry.delete({ where: { id, userId } });
+        })
+        .catch(rethrowStockWriteFailure),
+    );
   }
 
   private async ensureOwnedEntry(userId: string, id: string) {
