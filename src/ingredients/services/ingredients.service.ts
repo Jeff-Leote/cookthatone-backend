@@ -1,11 +1,13 @@
 import {
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { Ingredient, Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { capitalizeFirst } from '../../common/capitalize';
+import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import {
   limitLockWait,
   lockUserStock,
@@ -138,15 +140,51 @@ export class IngredientsService {
     };
   }
 
-  // Ingrédients de l'utilisateur désignés par leurs identifiants, via le client
-  // de la transaction de l'appelant. Un identifiant inconnu ou d'un autre
-  // utilisateur est simplement absent du résultat.
-  findManyByIdsWithTx(
-    tx: Prisma.TransactionClient,
+  // Publique : les modules qui reçoivent un identifiant d'ingrédient (stock,
+  // recettes, import) passent par ce contrôle plutôt que de lire la table, comme
+  // pour `RecipesService.ensureOwnedRecipe`. Identifiant inconnu : 404 ;
+  // ingrédient d'un autre utilisateur : 403. Le client de la transaction de
+  // l'appelant peut être fourni.
+  async ensureOwnedIngredient(
+    userId: string,
+    id: string,
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<Ingredient> {
+    const ingredient = await client.ingredient.findUnique({ where: { id } });
+    if (!ingredient) {
+      throw new NotFoundException('Ingrédient introuvable');
+    }
+    if (ingredient.userId !== userId) {
+      throw new ForbiddenException(ACCESS_DENIED_MESSAGE);
+    }
+    return ingredient;
+  }
+
+  // Même contrôle pour une liste d'identifiants, en une seule lecture. Les
+  // identifiants sont évalués dans l'ordre reçu (doublons ignorés) : le premier
+  // inconnu (404) ou appartenant à un autre utilisateur (403) décide de la
+  // réponse. Résultat : les ingrédients, indexés par identifiant.
+  async ensureOwnedIngredients(
     userId: string,
     ids: string[],
-  ): Promise<Ingredient[]> {
-    return tx.ingredient.findMany({ where: { id: { in: ids }, userId } });
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<Map<string, Ingredient>> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return new Map();
+    const rows = await client.ingredient.findMany({
+      where: { id: { in: unique } },
+    });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    for (const id of unique) {
+      const ingredient = byId.get(id);
+      if (!ingredient) {
+        throw new NotFoundException('Ingrédient introuvable');
+      }
+      if (ingredient.userId !== userId) {
+        throw new ForbiddenException(ACCESS_DENIED_MESSAGE);
+      }
+    }
+    return byId;
   }
 
   // L'unité d'un ingrédient est modifiable. Dans la même famille (g et kg),
@@ -171,12 +209,7 @@ export class IngredientsService {
     id: string,
     dto: UpdateIngredientDto,
   ) {
-    const ingredient = await this.prisma.ingredient.findUnique({
-      where: { id },
-    });
-    if (!ingredient || ingredient.userId !== userId) {
-      throw new NotFoundException('Ingrédient introuvable');
-    }
+    const ingredient = await this.ensureOwnedIngredient(userId, id);
 
     const newUnit = dto.defaultUnit ?? ingredient.defaultUnit;
     const newEquivalence =
@@ -309,12 +342,7 @@ export class IngredientsService {
   }
 
   async remove(userId: string, id: string) {
-    const ingredient = await this.prisma.ingredient.findUnique({
-      where: { id },
-    });
-    if (!ingredient || ingredient.userId !== userId) {
-      throw new NotFoundException('Ingrédient introuvable');
-    }
+    await this.ensureOwnedIngredient(userId, id);
 
     try {
       await this.prisma.ingredient.delete({ where: { id } });
@@ -327,7 +355,8 @@ export class IngredientsService {
           'Cet ingrédient est utilisé dans une recette ou dans le stock',
         );
       }
-      throw error;
+      // Supprimé entre le contrôle et l'écriture (P2025) : 404 plutôt que 500.
+      throw this.translateMissing(error);
     }
   }
 }

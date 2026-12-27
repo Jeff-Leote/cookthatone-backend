@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { IngredientsService } from '../../ingredients/services/ingredients.service';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import {
   limitLockWait,
@@ -28,6 +29,7 @@ export class StockService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly userWrites: UserWriteQueue,
+    private readonly ingredients: IngredientsService,
   ) {}
 
   findAll(userId: string, query: FindStockQueryDto) {
@@ -54,16 +56,11 @@ export class StockService {
   // stock de l'utilisateur, puis par une transaction qui prend d'abord le verrou
   // de stock de l'utilisateur : une validation de repas ou de liste de courses
   // simultanée n'écrase jamais la quantité saisie, et inversement. Le contrôle
-  // d'appartenance passe avant la file. L'ingrédient est relu après le verrou :
+  // d'appartenance (404 si l'ingrédient est inconnu, 403 s'il est à un autre
+  // utilisateur) passe avant la file. L'ingrédient est relu après le verrou :
   // son unité peut changer en même temps (changement d'unité d'un ingrédient).
   async create(userId: string, dto: CreateStockDto) {
-    const owned = await this.prisma.ingredient.findFirst({
-      where: { id: dto.ingredientId, userId },
-      select: { id: true },
-    });
-    if (!owned) {
-      throw new NotFoundException('Ingrédient introuvable');
-    }
+    await this.ingredients.ensureOwnedIngredient(userId, dto.ingredientId);
 
     return this.userWrites.run(userId, () => this.createLocked(userId, dto));
   }

@@ -106,9 +106,10 @@ export class RecipeImportController {
   })
   @ApiResponse({ status: 401, description: 'Jeton absent ou invalide' })
   @ApiResponse({
-    status: 404,
-    description: "Ingrédient introuvable (ou d'un autre utilisateur)",
+    status: 403,
+    description: "Ingrédient d'un autre utilisateur",
   })
+  @ApiResponse({ status: 404, description: 'Ingrédient introuvable' })
   @ApiResponse({
     status: 409,
     description: 'Création simultanée du même ingrédient : réessaie',

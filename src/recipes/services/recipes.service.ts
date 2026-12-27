@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, Unit } from '@prisma/client';
+import { IngredientsService } from '../../ingredients/services/ingredients.service';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import {
@@ -22,6 +23,7 @@ import { FindRecipesQueryDto } from '../dtos/find-recipes-query.dto';
 
 const UNIQUE_CONSTRAINT_VIOLATION = 'P2002';
 const RECORD_NOT_FOUND = 'P2025';
+const FOREIGN_KEY_CONSTRAINT_VIOLATION = 'P2003';
 const RECIPE_LIST_CACHE_TTL_SECONDS = 30;
 
 function cachePrefix(userId: string): string {
@@ -33,6 +35,7 @@ export class RecipesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
+    private readonly ingredients: IngredientsService,
   ) {}
 
   async findAll(userId: string, query: FindRecipesQueryDto) {
@@ -100,6 +103,30 @@ export class RecipesService {
     dto: CreateRecipeDto,
   ) {
     await this.assertIngredientUnits(tx, userId, dto.ingredients ?? []);
+    try {
+      return await this.insertRecipe(tx, userId, dto);
+    } catch (error) {
+      throw this.translateMissingIngredient(error);
+    }
+  }
+
+  // Un ingrédient supprimé entre le contrôle d'appartenance et l'écriture
+  // lève P2003 : même réponse qu'un ingrédient inconnu, plutôt qu'un 500.
+  private translateMissingIngredient(error: unknown): unknown {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === FOREIGN_KEY_CONSTRAINT_VIOLATION
+    ) {
+      return new NotFoundException('Ingrédient introuvable');
+    }
+    return error;
+  }
+
+  private insertRecipe(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    dto: CreateRecipeDto,
+  ) {
     return tx.recipe.create({
       data: {
         userId,
@@ -175,7 +202,7 @@ export class RecipesService {
       ) {
         throw new ConflictException('Cet ingrédient est déjà dans la recette');
       }
-      throw error;
+      throw this.translateMissingIngredient(error);
     }
   }
 
@@ -253,26 +280,26 @@ export class RecipesService {
     });
   }
 
-  // Chaque ingrédient appartient à l'utilisateur et la ligne de recette est
-  // dans une unité compatible avec l'unité (définitive) de l'ingrédient :
-  // sinon les quantités de la recette et du stock ne seraient pas comparables.
+  // Chaque ingrédient appartient à l'utilisateur (404 s'il est inconnu, 403 s'il
+  // est à un autre, avant tout autre contrôle) et la ligne de recette est dans
+  // une unité compatible avec l'unité (définitive) de l'ingrédient : sinon les
+  // quantités de la recette et du stock ne seraient pas comparables.
   private async assertIngredientUnits(
     client: Prisma.TransactionClient,
     userId: string,
     lines: { ingredientId: string; unit: Unit }[],
   ) {
     if (lines.length === 0) return;
-    const ids = [...new Set(lines.map((line) => line.ingredientId))];
-    const ingredients = await client.ingredient.findMany({
-      where: { id: { in: ids }, userId },
-    });
-    const byId = new Map(
-      ingredients.map((ingredient) => [ingredient.id, ingredient]),
+    const byId = await this.ingredients.ensureOwnedIngredients(
+      userId,
+      lines.map((line) => line.ingredientId),
+      client,
     );
     const seen = new Set<string>();
     for (const line of lines) {
       const ingredient = byId.get(line.ingredientId);
       if (!ingredient) {
+        // Ne peut pas arriver : le contrôle ci-dessus a refusé tout absent.
         throw new NotFoundException('Ingrédient introuvable');
       }
       // Une ligne par ingrédient (contrainte unique en base) : sans ce contrôle,

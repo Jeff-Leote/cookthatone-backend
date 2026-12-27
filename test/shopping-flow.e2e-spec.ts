@@ -476,12 +476,12 @@ describe('Parcours liste de courses (e2e)', () => {
       );
     });
 
-    it("refuse un ingrédient qui n'appartient pas à l'utilisateur (404)", async () => {
+    it("refuse un ingrédient qui n'appartient pas à l'utilisateur (403)", async () => {
       await request(server)
         .post('/stock')
         .set('Authorization', `Bearer ${token2}`)
         .send({ ingredientId: rizId, quantity: 1, unit: 'KG' })
-        .expect(404);
+        .expect(403);
     });
 
     it("convertit le stock quand l'unité de l'ingrédient change dans la même famille (g vers kg)", async () => {
@@ -521,12 +521,12 @@ describe('Parcours liste de courses (e2e)', () => {
       );
     });
 
-    it("refuse de modifier l'ingrédient d'un autre utilisateur (404)", async () => {
+    it("refuse de modifier l'ingrédient d'un autre utilisateur (403)", async () => {
       await request(server)
         .patch(`/ingredients/${rizId}`)
         .set('Authorization', `Bearer ${token2}`)
         .send({ defaultUnit: 'KG' })
-        .expect(404);
+        .expect(403);
     });
 
     it('génère la liste en comparant le besoin (kg) au stock converti (g)', async () => {

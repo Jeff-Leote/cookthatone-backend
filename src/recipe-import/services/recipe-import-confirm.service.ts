@@ -103,6 +103,18 @@ export class RecipeImportConfirmService {
     userId: string,
     dto: ConfirmImportDto,
   ): Promise<ConfirmImportResponse> {
+    // Ingrédients désignés par identifiant : contrôlés avant toute écriture
+    // (404 si inconnu, 403 s'il est à un autre utilisateur), même si une autre
+    // ligne est invalide. Le rapprochement par nom ne voit que le catalogue de
+    // l'utilisateur.
+    const referenced = await this.ingredients.ensureOwnedIngredients(
+      userId,
+      dto.ingredients
+        .filter((line) => !isPresent(line.name))
+        .map((line) => line.ingredientId as string),
+      tx,
+    );
+
     const namedLines = dto.ingredients.filter((line) => isPresent(line.name));
     const resolution = await this.ingredients.findOrCreateManyWithTx(
       tx,
@@ -155,7 +167,9 @@ export class RecipeImportConfirmService {
         line.quantity = roundQuantity(line.quantity);
       }
     }
-    await this.assertValidQuantities(tx, userId, lines, namesById);
+    for (const [id, ingredient] of referenced)
+      namesById.set(id, ingredient.name);
+    this.assertValidQuantities(lines, namesById);
 
     const recipe = await this.recipes.createWithTx(tx, userId, {
       title: dto.title,
@@ -183,27 +197,21 @@ export class RecipeImportConfirmService {
 
   // Le total d'une ligne réunie reste dans les bornes d'une ligne seule : ni
   // nul (très petites quantités arrondies), ni infini, ni au-dessus du plafond.
-  // Le nom n'est lu en base que pour dire quelle ligne est en cause.
-  private async assertValidQuantities(
-    tx: Prisma.TransactionClient,
-    userId: string,
+  // Le nom sert seulement à dire quelle ligne est en cause.
+  private assertValidQuantities(
     lines: MergedLine[],
     namesById: Map<string, string>,
-  ): Promise<void> {
+  ): void {
     const invalid = lines.find(
       ({ quantity }) =>
         !Number.isFinite(quantity) || quantity <= 0 || quantity > MAX_QUANTITY,
     );
     if (!invalid) return;
 
-    let name = namesById.get(invalid.ingredientId);
+    const name = namesById.get(invalid.ingredientId);
     if (name === undefined) {
-      const [found] = await this.ingredients.findManyByIdsWithTx(tx, userId, [
-        invalid.ingredientId,
-      ]);
-      // Même réponse qu'un ingrédient inconnu ou d'un autre utilisateur.
-      if (!found) throw new NotFoundException('Ingrédient introuvable');
-      name = found.name;
+      // Ne peut pas arriver : toute ligne a son nom (créé, rapproché ou contrôlé).
+      throw new NotFoundException('Ingrédient introuvable');
     }
     throw new BadRequestException(totalQuantityMessage(name));
   }
