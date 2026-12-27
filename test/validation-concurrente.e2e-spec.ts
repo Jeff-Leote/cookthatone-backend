@@ -170,7 +170,9 @@ describe('Validation simultanée : repas et listes de courses (e2e)', () => {
     app.useGlobalPipes(
       new ValidationPipe({ whitelist: true, transform: true }),
     );
-    await app.init();
+    // Serveur démarré une fois : sinon supertest l'ouvre pour la première requête
+    // d'une rafale et le referme dès qu'elle se termine (`ECONNRESET` possible).
+    await app.listen(0, '127.0.0.1');
     server = app.getHttpServer();
     prisma = app.get(PrismaService);
 

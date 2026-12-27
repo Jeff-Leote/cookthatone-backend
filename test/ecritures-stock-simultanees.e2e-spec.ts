@@ -305,7 +305,10 @@ describe('Écritures de stock simultanées d’un même utilisateur (e2e)', () =
     nestApp.useGlobalPipes(
       new ValidationPipe({ whitelist: true, transform: true }),
     );
-    await nestApp.init();
+    // Serveur démarré une fois pour toutes : sans cela, supertest l'ouvre pour
+    // la première requête puis le referme dès qu'elle se termine, et les autres
+    // requêtes d'une rafale encore en cours reçoivent `ECONNRESET`.
+    await nestApp.listen(0, '127.0.0.1');
     return nestApp as INestApplication<App>;
   };
 
