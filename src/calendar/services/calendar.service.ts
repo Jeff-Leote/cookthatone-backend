@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, Unit } from '@prisma/client';
+import { Ingredient, Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import {
   compareIds,
@@ -234,6 +234,7 @@ export class CalendarService {
     // mouvement précédent.
     const previous = await tx.calendarEntryConsumption.findMany({
       where: { calendarEntryId },
+      include: { ingredient: true },
     });
     await tx.calendarEntryConsumption.deleteMany({
       where: { calendarEntryId },
@@ -275,22 +276,75 @@ export class CalendarService {
     return deficits;
   }
 
+  // Rend au stock ce que le repas avait consommé. L'unité par défaut de
+  // l'ingrédient a pu changer depuis (le stock est alors converti, pas
+  // l'historique) : la quantité est donc toujours convertie de l'unité de la
+  // consommation vers celle du stock, comme `consumeLine` le fait dans l'autre
+  // sens. Sans ligne de stock, on la recrée dans l'unité actuelle de l'ingrédient.
+  //
+  // L'historique est déjà effacé quand on arrive ici : un abandon perd donc la
+  // quantité. Il n'a lieu que si une ligne de stock existe dans une unité sans
+  // équivalent, ou si le résultat n'est pas une quantité exploitable (nulle
+  // après arrondi, infinie) ; dans tous ces cas, un avertissement est journalisé
+  // et rien n'est écrit. Sans ligne de stock et sans équivalent dans l'unité
+  // actuelle de l'ingrédient, la ligne est recréée dans l'unité de la
+  // consommation : rien n'est perdu.
   private async restoreOne(
     tx: Prisma.TransactionClient,
     userId: string,
-    consumption: { ingredientId: string; quantity: number; unit: Unit },
+    consumption: {
+      ingredientId: string;
+      quantity: number;
+      unit: Unit;
+      ingredient: Ingredient;
+    },
   ) {
-    await tx.stock.upsert({
+    const { ingredient } = consumption;
+    const stock = await tx.stock.findUnique({
       where: {
         userId_ingredientId: { userId, ingredientId: consumption.ingredientId },
       },
-      create: {
+    });
+    let targetUnit = stock?.unit ?? ingredient.defaultUnit;
+    let restored = convertQuantity(
+      consumption.quantity,
+      consumption.unit,
+      targetUnit,
+      ingredient.gramsPerTablespoon,
+    );
+    if (restored === null) {
+      // Comme à la consommation : jamais d'erreur serveur, et pas de quantité
+      // sans rapport ajoutée à une ligne de stock existante.
+      this.logger.warn(
+        `Unités incompatibles pour « ${ingredient.name} » : ${unitLabel(consumption.unit)} consommé, ${unitLabel(targetUnit)} ${stock ? 'en stock' : "par défaut pour l'ingrédient"}`,
+      );
+      if (stock) {
+        return;
+      }
+      targetUnit = consumption.unit;
+      restored = consumption.quantity;
+    }
+    if (!Number.isFinite(restored) || restored <= 0) {
+      this.logger.warn(
+        `Quantité à restituer inexploitable pour « ${ingredient.name} » : rien n'est rendu au stock`,
+      );
+      return;
+    }
+
+    if (stock) {
+      await tx.stock.update({
+        where: { id: stock.id },
+        data: { quantity: roundQuantity(stock.quantity + restored) },
+      });
+      return;
+    }
+    await tx.stock.create({
+      data: {
         userId,
         ingredientId: consumption.ingredientId,
-        quantity: consumption.quantity,
-        unit: consumption.unit,
+        quantity: restored,
+        unit: targetUnit,
       },
-      update: { quantity: { increment: consumption.quantity } },
     });
   }
 
