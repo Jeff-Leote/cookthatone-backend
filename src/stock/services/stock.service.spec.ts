@@ -7,6 +7,7 @@ import {
 import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma, Unit } from '@prisma/client';
 import {
+  ACCESS_DENIED_MESSAGE,
   CONCURRENT_OPERATION_MESSAGE,
   STOCK_BUSY_MESSAGE,
 } from '../../common/messages';
@@ -15,6 +16,7 @@ import {
   StockQueueFullException,
 } from '../../common/stock-busy.exception';
 
+import { IngredientsService } from '../../ingredients/services/ingredients.service';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { UserWriteQueue } from '../../common/user-write-queue';
 import { StockService } from './stock.service';
@@ -22,6 +24,9 @@ import { StockService } from './stock.service';
 describe('StockService', () => {
   let service: StockService;
   let queue: UserWriteQueue;
+  // Le contrôle d'appartenance de l'ingrédient est celui d'IngredientsService
+  // (testé dans son propre fichier) ; l'ingrédient relu sous verrou reste lu ici.
+  let ingredients: { ensureOwnedIngredient: jest.Mock };
   let prisma: {
     stock: {
       findMany: jest.Mock;
@@ -72,12 +77,14 @@ describe('StockService', () => {
     prisma.$transaction.mockImplementation(
       (callback: (tx: typeof prisma) => Promise<unknown>) => callback(prisma),
     );
+    ingredients = { ensureOwnedIngredient: jest.fn().mockResolvedValue(flour) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         StockService,
         { provide: PrismaService, useValue: prisma },
         UserWriteQueue,
+        { provide: IngredientsService, useValue: ingredients },
       ],
     }).compile();
 
@@ -157,8 +164,10 @@ describe('StockService', () => {
     expect(prisma.stock.create).not.toHaveBeenCalled();
   });
 
-  it('rejects an ingredient that does not belong to the user', async () => {
-    prisma.ingredient.findFirst.mockResolvedValue(null);
+  it('rejects an ingredient of another user (403)', async () => {
+    ingredients.ensureOwnedIngredient.mockRejectedValue(
+      new ForbiddenException(ACCESS_DENIED_MESSAGE),
+    );
 
     await expect(
       service.create('user-1', {
@@ -166,7 +175,28 @@ describe('StockService', () => {
         quantity: 1,
         unit: Unit.G,
       }),
-    ).rejects.toBeInstanceOf(NotFoundException);
+    ).rejects.toThrow(new ForbiddenException(ACCESS_DENIED_MESSAGE));
+    expect(ingredients.ensureOwnedIngredient).toHaveBeenCalledWith(
+      'user-1',
+      'ingredient-2',
+    );
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.stock.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unknown ingredient (404)', async () => {
+    ingredients.ensureOwnedIngredient.mockRejectedValue(
+      new NotFoundException('Ingrédient introuvable'),
+    );
+
+    await expect(
+      service.create('user-1', {
+        ingredientId: 'inconnu',
+        quantity: 1,
+        unit: Unit.G,
+      }),
+    ).rejects.toThrow(new NotFoundException('Ingrédient introuvable'));
+    expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(prisma.stock.create).not.toHaveBeenCalled();
   });
 
@@ -310,6 +340,7 @@ describe('StockService', () => {
       journal = [];
       prisma.$queryRaw = recordSql();
       prisma.ingredient.findFirst = record('lecture ingrédient', flour);
+      ingredients.ensureOwnedIngredient = record('contrôle ingrédient', flour);
       prisma.stock.findUnique = record('contrôle appartenance', ownedStock);
       prisma.stock.create = record('création', ownedStock);
       prisma.stock.update = record('modification', ownedStock);
@@ -326,7 +357,7 @@ describe('StockService', () => {
       await service.create('user-1', newStock);
 
       expect(journal).toEqual([
-        'lecture ingrédient',
+        'contrôle ingrédient',
         'délai de verrou',
         'verrou utilisateur',
         'lecture ingrédient',
@@ -368,7 +399,19 @@ describe('StockService', () => {
       expect(String(values[0])).toContain('user-1');
     });
 
-    it('création : ingrédient d’un autre utilisateur en 404, sans écriture', async () => {
+    it('création : ingrédient d’un autre utilisateur en 403, sans écriture', async () => {
+      ingredients.ensureOwnedIngredient.mockRejectedValue(
+        new ForbiddenException(ACCESS_DENIED_MESSAGE),
+      );
+
+      await expect(service.create('user-1', newStock)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+    });
+
+    it('création : ingrédient supprimé entre le contrôle et le verrou en 404, sans écriture', async () => {
       prisma.ingredient.findFirst.mockResolvedValue(null);
 
       await expect(service.create('user-1', newStock)).rejects.toBeInstanceOf(
@@ -510,16 +553,20 @@ describe('StockService', () => {
       },
     );
 
-    it('création : ingrédient inconnu ou d’un autre utilisateur (404), la file n’est pas touchée', async () => {
-      const run = jest.spyOn(queue, 'run');
-      prisma.ingredient.findFirst.mockResolvedValue(null);
+    it.each([
+      ['inconnu', new NotFoundException('Ingrédient introuvable')],
+      ['d’un autre utilisateur', new ForbiddenException(ACCESS_DENIED_MESSAGE)],
+    ] as const)(
+      'création : ingrédient %s refusé, la file n’est pas touchée',
+      async (_label, failure) => {
+        const run = jest.spyOn(queue, 'run');
+        ingredients.ensureOwnedIngredient.mockRejectedValue(failure);
 
-      await expect(service.create('user-1', input)).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+        await expect(service.create('user-1', input)).rejects.toBe(failure);
 
-      expect(run).not.toHaveBeenCalled();
-    });
+        expect(run).not.toHaveBeenCalled();
+      },
+    );
 
     it.each([
       [

@@ -30,6 +30,7 @@ interface RecipeResponse {
 
 const ALREADY_EXISTS = 'Cet ingrédient existe déjà';
 const NOT_FOUND = 'Ingrédient introuvable';
+const ACCESS_DENIED = "Tu n'as pas accès à cette ressource";
 
 // Renommage d'un ingrédient (#135) : le nom se corrige, les lignes qui
 // pointent vers l'ingrédient suivent, et les règles d'unicité et
@@ -218,11 +219,11 @@ describe('Renommage d’un ingrédient (e2e)', () => {
     expect(body<IngredientResponse>(res).name).toBe('Levure rename');
   });
 
-  it('refuse de renommer l’ingrédient d’un autre utilisateur (404, nom inchangé)', async () => {
+  it('refuse de renommer l’ingrédient d’un autre utilisateur (403, nom inchangé)', async () => {
     const mine = await createIngredient(tokens.user1, 'Miel rename');
 
-    const res = await rename(tokens.user2, mine.id, 'Miel pirate').expect(404);
-    expect(body<ErrorResponse>(res).message).toBe(NOT_FOUND);
+    const res = await rename(tokens.user2, mine.id, 'Miel pirate').expect(403);
+    expect(body<ErrorResponse>(res).message).toBe(ACCESS_DENIED);
 
     const unchanged = await prisma.ingredient.findUniqueOrThrow({
       where: { id: mine.id },

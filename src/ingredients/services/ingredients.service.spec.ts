@@ -1,7 +1,12 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma, Unit } from '@prisma/client';
 import {
+  ACCESS_DENIED_MESSAGE,
   CONCURRENT_OPERATION_MESSAGE,
   STOCK_BUSY_MESSAGE,
 } from '../../common/messages';
@@ -129,15 +134,51 @@ describe('IngredientsService', () => {
     });
   });
 
-  it('throws NotFoundException when the ingredient does not belong to the user', async () => {
+  it('throws ForbiddenException when the ingredient belongs to another user', async () => {
     prisma.ingredient.findUnique.mockResolvedValue({
       ...ownedIngredient,
       userId: 'someone-else',
     });
 
-    await expect(
-      service.remove('user-1', 'ingredient-1'),
-    ).rejects.toBeInstanceOf(NotFoundException);
+    const attempt = service.remove('user-1', 'ingredient-1');
+
+    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toThrow(ACCESS_DENIED_MESSAGE);
+    expect(prisma.ingredient.delete).not.toHaveBeenCalled();
+  });
+
+  it('renvoie 404 (et non 500) quand l’ingrédient est supprimé entre le contrôle et l’écriture (P2025)', async () => {
+    prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+    prisma.ingredient.delete.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('Record not found', {
+        code: 'P2025',
+        clientVersion: '7.8.0',
+      }),
+    );
+
+    const attempt = service.remove('user-1', 'ingredient-1');
+
+    await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+    await expect(attempt).rejects.toThrow('Ingrédient introuvable');
+  });
+
+  it('laisse remonter une autre erreur de base à la suppression', async () => {
+    const failure = new Error('connexion perdue');
+    prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+    prisma.ingredient.delete.mockRejectedValue(failure);
+
+    await expect(service.remove('user-1', 'ingredient-1')).rejects.toBe(
+      failure,
+    );
+  });
+
+  it('throws NotFoundException when removing an unknown ingredient', async () => {
+    prisma.ingredient.findUnique.mockResolvedValue(null);
+
+    const attempt = service.remove('user-1', 'inconnu');
+
+    await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+    await expect(attempt).rejects.toThrow('Ingrédient introuvable');
     expect(prisma.ingredient.delete).not.toHaveBeenCalled();
   });
 
@@ -293,16 +334,133 @@ describe('IngredientsService', () => {
       expect(prisma.ingredient.update).not.toHaveBeenCalled();
     });
 
-    it('throws NotFoundException for an ingredient of another user', async () => {
+    it('throws ForbiddenException for an ingredient of another user', async () => {
       prisma.ingredient.findUnique.mockResolvedValue({
         ...ownedIngredient,
         userId: 'someone-else',
       });
 
-      await expect(
-        service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      const attempt = service.update('user-1', 'ingredient-1', {
+        defaultUnit: Unit.KG,
+      });
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toThrow(ACCESS_DENIED_MESSAGE);
       expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('ensureOwnedIngredient() et ensureOwnedIngredients()', () => {
+    const other = {
+      ...ownedIngredient,
+      id: 'ingredient-2',
+      name: 'Secret',
+      userId: 'someone-else',
+    };
+    const second = { ...ownedIngredient, id: 'ingredient-3', name: 'Poivre' };
+
+    it('renvoie l’ingrédient de l’utilisateur, lu par identifiant seul', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(ownedIngredient);
+
+      const result = await service.ensureOwnedIngredient(
+        'user-1',
+        'ingredient-1',
+      );
+
+      expect(result).toBe(ownedIngredient);
+      expect(prisma.ingredient.findUnique).toHaveBeenCalledWith({
+        where: { id: 'ingredient-1' },
+      });
+    });
+
+    it('renvoie 404 pour un identifiant inconnu', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(null);
+
+      const attempt = service.ensureOwnedIngredient('user-1', 'inconnu');
+
+      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+      await expect(attempt).rejects.toThrow('Ingrédient introuvable');
+    });
+
+    it('renvoie 403 sans nom ni détail pour l’ingrédient d’un autre utilisateur', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(other);
+
+      const attempt = service.ensureOwnedIngredient('user-1', 'ingredient-2');
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toThrow(ACCESS_DENIED_MESSAGE);
+      await expect(attempt).rejects.not.toThrow(/Secret/);
+    });
+
+    it('lit avec le client de la transaction quand il est fourni', async () => {
+      const tx = {
+        ingredient: {
+          findUnique: jest.fn().mockResolvedValue(ownedIngredient),
+        },
+      };
+
+      await service.ensureOwnedIngredient(
+        'user-1',
+        'ingredient-1',
+        tx as unknown as Prisma.TransactionClient,
+      );
+
+      expect(tx.ingredient.findUnique).toHaveBeenCalledTimes(1);
+      expect(prisma.ingredient.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('contrôle une liste en une seule lecture, doublons ignorés', async () => {
+      prisma.ingredient.findMany.mockResolvedValue([ownedIngredient, second]);
+
+      const result = await service.ensureOwnedIngredients('user-1', [
+        'ingredient-1',
+        'ingredient-3',
+        'ingredient-1',
+      ]);
+
+      expect(prisma.ingredient.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.ingredient.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['ingredient-1', 'ingredient-3'] } },
+      });
+      expect([...result.keys()]).toEqual(['ingredient-1', 'ingredient-3']);
+    });
+
+    it('ne lit rien pour une liste vide', async () => {
+      const result = await service.ensureOwnedIngredients('user-1', []);
+
+      expect(result.size).toBe(0);
+      expect(prisma.ingredient.findMany).not.toHaveBeenCalled();
+    });
+
+    it('renvoie 404 si un identifiant de la liste est inconnu', async () => {
+      prisma.ingredient.findMany.mockResolvedValue([ownedIngredient]);
+
+      await expect(
+        service.ensureOwnedIngredients('user-1', ['ingredient-1', 'inconnu']),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('renvoie 403 si un identifiant de la liste appartient à un autre utilisateur', async () => {
+      prisma.ingredient.findMany.mockResolvedValue([ownedIngredient, other]);
+
+      const attempt = service.ensureOwnedIngredients('user-1', [
+        'ingredient-1',
+        'ingredient-2',
+      ]);
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toThrow(ACCESS_DENIED_MESSAGE);
+    });
+
+    it('suit l’ordre reçu : le premier identifiant fautif décide de la réponse', async () => {
+      prisma.ingredient.findMany.mockResolvedValue([ownedIngredient, other]);
+
+      await expect(
+        service.ensureOwnedIngredients('user-1', ['inconnu', 'ingredient-2']),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        service.ensureOwnedIngredients('user-1', ['ingredient-2', 'inconnu']),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 
@@ -442,24 +600,39 @@ describe('IngredientsService', () => {
       await expect(attempt).rejects.toThrow('Ingrédient introuvable');
     });
 
-    it('refuse de renommer l’ingrédient d’un autre utilisateur (404, rien n’est écrit)', async () => {
+    it('refuse de renommer l’ingrédient d’un autre utilisateur (403, rien n’est écrit)', async () => {
       prisma.ingredient.findUnique.mockResolvedValue({
         ...ownedIngredient,
         userId: 'someone-else',
       });
 
-      await expect(
-        service.update('user-1', 'ingredient-1', { name: 'Tomates' }),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      const attempt = service.update('user-1', 'ingredient-1', {
+        name: 'Tomates',
+      });
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toThrow(ACCESS_DENIED_MESSAGE);
+      await expect(attempt).rejects.not.toThrow(/Tomate/);
       expect(prisma.ingredient.update).not.toHaveBeenCalled();
     });
 
     it('renvoie 404 pour un ingrédient inconnu', async () => {
       prisma.ingredient.findUnique.mockResolvedValue(null);
 
+      const attempt = service.update('user-1', 'inconnu', { name: 'Tomates' });
+
+      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+      await expect(attempt).rejects.toThrow('Ingrédient introuvable');
+      expect(prisma.ingredient.update).not.toHaveBeenCalled();
+    });
+
+    it('renvoie 404 pour un ingrédient inconnu lors d’un changement d’unité, sans verrou', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue(null);
+
       await expect(
-        service.update('user-1', 'inconnu', { name: 'Tomates' }),
+        service.update('user-1', 'inconnu', { defaultUnit: Unit.KG }),
       ).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(prisma.ingredient.update).not.toHaveBeenCalled();
     });
 
@@ -737,7 +910,7 @@ describe('IngredientsService', () => {
       expect(prisma.$queryRaw).not.toHaveBeenCalled();
     });
 
-    it('ne prend aucun verrou pour un ingrédient d’un autre utilisateur (404)', async () => {
+    it('ne prend aucun verrou pour un ingrédient d’un autre utilisateur (403)', async () => {
       prisma.ingredient.findUnique.mockResolvedValue({
         ...ownedIngredient,
         userId: 'someone-else',
@@ -745,7 +918,7 @@ describe('IngredientsService', () => {
 
       await expect(
         service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toBeInstanceOf(ForbiddenException);
 
       expect(prisma.$queryRaw).not.toHaveBeenCalled();
     });
@@ -836,7 +1009,7 @@ describe('IngredientsService', () => {
       expect(queue.trackedUsers).toBe(0);
     });
 
-    it('un renommage seul ou un ingrédient refusé (404) n’entrent pas dans la file', async () => {
+    it('un renommage seul ou un ingrédient refusé (403) n’entrent pas dans la file', async () => {
       const run = jest.spyOn(queue, 'run');
       await service.update('user-1', 'ingredient-1', { name: 'Tomates' });
 
@@ -846,7 +1019,7 @@ describe('IngredientsService', () => {
       });
       await expect(
         service.update('user-1', 'ingredient-1', { defaultUnit: Unit.KG }),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toBeInstanceOf(ForbiddenException);
 
       expect(run).not.toHaveBeenCalled();
     });
