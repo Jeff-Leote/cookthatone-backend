@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, Unit } from '@prisma/client';
 import { IngredientsService } from '../../ingredients/services/ingredients.service';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import type { PrismaService } from '../../prisma/services/prisma.service';
 import { RecipesService } from '../../recipes/services/recipes.service';
 import type { RedisService } from '../../redis/services/redis.service';
@@ -240,7 +241,7 @@ function setup() {
   const concurrency = new ConfirmConcurrencyService();
   const service = new RecipeImportConfirmService(
     prisma,
-    new IngredientsService(prisma),
+    new IngredientsService(prisma, new UserWriteQueue()),
     new RecipesService(prisma, redis as unknown as RedisService),
     concurrency,
   );

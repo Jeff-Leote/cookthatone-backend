@@ -1,16 +1,27 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma, Unit } from '@prisma/client';
-import { CONCURRENT_OPERATION_MESSAGE } from '../../common/messages';
+import {
+  CONCURRENT_OPERATION_MESSAGE,
+  STOCK_BUSY_MESSAGE,
+} from '../../common/messages';
+import {
+  StockBusyException,
+  StockQueueFullException,
+} from '../../common/stock-busy.exception';
+
 import { PrismaService } from '../../prisma/services/prisma.service';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import { ShoppingService } from './shopping.service';
 
 describe('ShoppingService', () => {
   let service: ShoppingService;
+  let queue: UserWriteQueue;
   let prisma: {
     shoppingList: {
       findMany: jest.Mock;
@@ -36,6 +47,7 @@ describe('ShoppingService', () => {
       delete: jest.Mock;
     };
     ingredient: { findMany: jest.Mock };
+    $queryRaw: jest.Mock;
     $transaction: jest.Mock;
   };
 
@@ -73,6 +85,8 @@ describe('ShoppingService', () => {
         delete: jest.fn(),
       },
       ingredient: { findMany: jest.fn().mockResolvedValue([]) },
+      // Verrou de stock de l'utilisateur (`lockUserStock`).
+      $queryRaw: jest.fn().mockResolvedValue([]),
       $transaction: jest.fn(),
     };
     // Interactive transaction mock: runs the callback with the same mocked
@@ -86,10 +100,12 @@ describe('ShoppingService', () => {
       providers: [
         ShoppingService,
         { provide: PrismaService, useValue: prisma },
+        UserWriteQueue,
       ],
     }).compile();
 
     service = module.get<ShoppingService>(ShoppingService);
+    queue = module.get<UserWriteQueue>(UserWriteQueue);
   });
 
   it('should be defined', () => {
@@ -1256,5 +1272,260 @@ describe('ShoppingService', () => {
         );
       });
     });
+
+    describe('verrou de stock de l’utilisateur (#142)', () => {
+      // Journal commun : l'ordre exact des accès, du verrou de la liste aux
+      // lignes de stock.
+      let journal: string[];
+      // Les deux requêtes brutes d'une écriture de stock, dans l'ordre : le délai
+      // d'attente des verrous, puis le verrou de l'utilisateur.
+      const recordSql = () =>
+        jest.fn().mockImplementation((parts: string[]) => {
+          journal.push(
+            parts.join('?').includes('set_config')
+              ? 'délai de verrou'
+              : 'verrou utilisateur',
+          );
+          return Promise.resolve([]);
+        });
+      const record = (label: string, result: unknown) =>
+        jest.fn().mockImplementation(() => {
+          journal.push(label);
+          return Promise.resolve(result);
+        });
+      const stockOf = (args: StockArgs) =>
+        `stock ${args.where.userId_ingredientId.ingredientId}`;
+
+      beforeEach(() => {
+        journal = [];
+        prisma.shoppingList.updateMany = record('liste réclamée', {
+          count: 1,
+        });
+        prisma.$queryRaw = recordSql();
+        prisma.shoppingItem.findMany = record('lecture des lignes', [
+          purchased('ing-b'),
+          purchased('ing-a'),
+        ]);
+        prisma.shoppingItem.update.mockResolvedValue({});
+        prisma.stock.findUnique.mockImplementation((args: StockArgs) => {
+          journal.push(stockOf(args));
+          return Promise.resolve(null);
+        });
+        prisma.stock.upsert.mockResolvedValue({});
+      });
+
+      it('validation : liste réclamée, puis verrou utilisateur, puis lignes de stock triées', async () => {
+        await service.validate('user-1', 'list-1');
+
+        expect(journal).toEqual([
+          'délai de verrou',
+          'liste réclamée',
+          'verrou utilisateur',
+          'lecture des lignes',
+          'stock ing-a',
+          'stock ing-b',
+        ]);
+        expect(
+          journal.filter((label) => label === 'verrou utilisateur'),
+        ).toHaveLength(1);
+      });
+
+      it('dévalidation : liste réclamée, puis verrou utilisateur, puis lignes de stock triées', async () => {
+        await service.unvalidate('user-1', 'list-1');
+
+        expect(journal).toEqual([
+          'délai de verrou',
+          'liste réclamée',
+          'verrou utilisateur',
+          'lecture des lignes',
+          'stock ing-a',
+          'stock ing-b',
+        ]);
+        expect(
+          journal.filter((label) => label === 'verrou utilisateur'),
+        ).toHaveLength(1);
+      });
+
+      it('dérive la clé de l’utilisateur du jeton', async () => {
+        await service.validate('user-1', 'list-1');
+
+        const values = (prisma.$queryRaw.mock.calls[1] as unknown[]).slice(1);
+        expect(values).toHaveLength(1);
+        expect(String(values[0])).toContain('user-1');
+      });
+
+      it('ne le prend pas quand la liste est déjà validée (409, validation)', async () => {
+        prisma.shoppingList.updateMany.mockResolvedValue({ count: 0 });
+
+        await expect(service.validate('user-1', 'list-1')).rejects.toThrow(
+          'Cette liste de courses est déjà validée',
+        );
+
+        expect(journal).not.toContain('verrou utilisateur');
+      });
+
+      it('ne le prend pas quand la liste n’est pas validée (409, dévalidation)', async () => {
+        prisma.shoppingList.updateMany.mockResolvedValue({ count: 0 });
+
+        await expect(service.unvalidate('user-1', 'list-1')).rejects.toThrow(
+          "Cette liste de courses n'est pas validée",
+        );
+
+        expect(journal).not.toContain('verrou utilisateur');
+      });
+
+      it('ne le prend pas pour la liste d’un autre utilisateur (403, aucune écriture)', async () => {
+        prisma.shoppingList.findUnique.mockResolvedValue({
+          ...ownedList,
+          userId: 'someone-else',
+        });
+
+        await expect(service.validate('user-1', 'list-1')).rejects.toThrow(
+          ForbiddenException,
+        );
+        await expect(service.unvalidate('user-1', 'list-1')).rejects.toThrow(
+          ForbiddenException,
+        );
+
+        expect(prisma.$queryRaw).not.toHaveBeenCalled();
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('répond 409 sans toucher au stock si la prise du verrou est annulée par la base', async () => {
+        prisma.$queryRaw.mockResolvedValue([]);
+        prisma.$queryRaw
+          .mockResolvedValueOnce([])
+          .mockRejectedValueOnce(conflict());
+        prisma.$queryRaw
+          .mockResolvedValueOnce([])
+          .mockRejectedValueOnce(conflict());
+
+        await expect(service.validate('user-1', 'list-1')).rejects.toThrow(
+          new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+        );
+        await expect(service.unvalidate('user-1', 'list-1')).rejects.toThrow(
+          new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+        );
+
+        expect(prisma.shoppingItem.findMany).not.toHaveBeenCalled();
+        expect(prisma.stock.upsert).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe('validate() et unvalidate() : file des écritures et attente de verrou (#142)', () => {
+    const lockTimeout = () =>
+      Object.assign(new Error('canceling statement due to lock timeout'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '55P03', kind: 'postgres' },
+      });
+    const expired = () =>
+      new Prisma.PrismaClientKnownRequestError('Transaction API error', {
+        code: 'P2028',
+        clientVersion: '7.8.0',
+      });
+
+    const list = { id: 'list-1', userId: 'user-1' };
+    const operations = [
+      ['validation', (userId: string) => service.validate(userId, 'list-1')],
+      [
+        'dévalidation',
+        (userId: string) => service.unvalidate(userId, 'list-1'),
+      ],
+    ] as const;
+
+    beforeEach(() => {
+      prisma.shoppingList.findUnique.mockResolvedValue(list);
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 1 });
+      prisma.shoppingItem.findMany.mockResolvedValue([]);
+    });
+
+    it.each(operations)(
+      '%s : passe par la file de l’utilisateur du jeton après le contrôle d’appartenance',
+      async (_name, operate) => {
+        const run = jest.spyOn(queue, 'run');
+
+        await operate('user-1');
+
+        expect(run).toHaveBeenCalledWith('user-1', expect.any(Function));
+        expect(
+          prisma.shoppingList.findUnique.mock.invocationCallOrder[0],
+        ).toBeLessThan(run.mock.invocationCallOrder[0]);
+        expect(queue.trackedUsers).toBe(0);
+      },
+    );
+
+    it.each(operations)(
+      '%s : liste d’un autre utilisateur (403), la file n’est pas touchée',
+      async (_name, operate) => {
+        const run = jest.spyOn(queue, 'run');
+        prisma.shoppingList.findUnique.mockResolvedValue({
+          ...list,
+          userId: 'someone-else',
+        });
+
+        await expect(operate('user-1')).rejects.toBeInstanceOf(
+          ForbiddenException,
+        );
+
+        expect(run).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(operations)(
+      '%s : file pleine, refus immédiat sans transaction ni écriture',
+      async (_name, operate) => {
+        jest
+          .spyOn(queue, 'run')
+          .mockRejectedValue(new StockQueueFullException());
+
+        await expect(operate('user-1')).rejects.toBeInstanceOf(
+          StockQueueFullException,
+        );
+
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.shoppingList.updateMany).not.toHaveBeenCalled();
+        expect(prisma.stock.upsert).not.toHaveBeenCalled();
+      },
+    );
+
+    describe.each(operations)(
+      '%s : attente de verrou trop longue',
+      (_name, operate) => {
+        it.each([
+          ['verrou de l’utilisateur (55P03)', lockTimeout],
+          ['transaction expirée (P2028)', expired],
+        ])(
+          '%s : 503, aucun article lu, aucun stock écrit',
+          async (_cause, makeError) => {
+            prisma.$queryRaw
+              .mockResolvedValueOnce([])
+              .mockRejectedValue(makeError());
+
+            const attempt = operate('user-1');
+
+            await expect(attempt).rejects.toBeInstanceOf(StockBusyException);
+            await expect(attempt).rejects.toThrow(STOCK_BUSY_MESSAGE);
+            expect(prisma.shoppingItem.findMany).not.toHaveBeenCalled();
+            expect(prisma.shoppingItem.update).not.toHaveBeenCalled();
+            expect(prisma.stock.upsert).not.toHaveBeenCalled();
+            expect(prisma.stock.update).not.toHaveBeenCalled();
+            expect(prisma.stock.delete).not.toHaveBeenCalled();
+          },
+        );
+
+        it('verrou de la liste non obtenu à temps : 503, le stock n’est pas touché', async () => {
+          prisma.shoppingList.updateMany.mockRejectedValue(lockTimeout());
+
+          await expect(operate('user-1')).rejects.toBeInstanceOf(
+            StockBusyException,
+          );
+
+          expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+          expect(prisma.shoppingItem.findMany).not.toHaveBeenCalled();
+        });
+      },
+    );
   });
 });

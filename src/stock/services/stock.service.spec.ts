@@ -6,11 +6,22 @@ import {
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma, Unit } from '@prisma/client';
+import {
+  CONCURRENT_OPERATION_MESSAGE,
+  STOCK_BUSY_MESSAGE,
+} from '../../common/messages';
+import {
+  StockBusyException,
+  StockQueueFullException,
+} from '../../common/stock-busy.exception';
+
 import { PrismaService } from '../../prisma/services/prisma.service';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import { StockService } from './stock.service';
 
 describe('StockService', () => {
   let service: StockService;
+  let queue: UserWriteQueue;
   let prisma: {
     stock: {
       findMany: jest.Mock;
@@ -20,6 +31,8 @@ describe('StockService', () => {
       delete: jest.Mock;
     };
     ingredient: { findFirst: jest.Mock };
+    $queryRaw: jest.Mock;
+    $transaction: jest.Mock;
   };
 
   const ownedStock = {
@@ -51,13 +64,25 @@ describe('StockService', () => {
       ingredient: {
         findFirst: jest.fn().mockResolvedValue(flour),
       },
+      // Verrou de stock de l'utilisateur (`lockUserStock`).
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      $transaction: jest.fn(),
     };
+    // Transaction interactive simulée : le rappel reçoit le même client.
+    prisma.$transaction.mockImplementation(
+      (callback: (tx: typeof prisma) => Promise<unknown>) => callback(prisma),
+    );
 
     const module: TestingModule = await Test.createTestingModule({
-      providers: [StockService, { provide: PrismaService, useValue: prisma }],
+      providers: [
+        StockService,
+        { provide: PrismaService, useValue: prisma },
+        UserWriteQueue,
+      ],
     }).compile();
 
     service = module.get<StockService>(StockService);
+    queue = module.get<UserWriteQueue>(UserWriteQueue);
   });
 
   it('should be defined', () => {
@@ -208,7 +233,7 @@ describe('StockService', () => {
     await service.remove('user-1', 'stock-1');
 
     expect(prisma.stock.delete).toHaveBeenCalledWith({
-      where: { id: 'stock-1' },
+      where: { id: 'stock-1', userId: 'user-1' },
     });
   });
   it('converts spoons into grams with the ingredient equivalence', async () => {
@@ -254,5 +279,328 @@ describe('StockService', () => {
       { data: { quantity: number; unit: Unit } },
     ];
     expect(args.data).toMatchObject({ quantity: 30, unit: Unit.G });
+  });
+
+  describe('verrou de stock de l’utilisateur (#142)', () => {
+    const prismaError = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError('erreur', {
+        code,
+        clientVersion: '7.8.0',
+      });
+    const record = (label: string, result: unknown) =>
+      jest.fn().mockImplementation(() => {
+        journal.push(label);
+        return Promise.resolve(result);
+      });
+    // Journal commun : l'ordre exact des accès de chaque opération.
+    let journal: string[];
+    // Les deux requêtes brutes d'une écriture de stock, dans l'ordre : le délai
+    // d'attente des verrous, puis le verrou de l'utilisateur.
+    const recordSql = () =>
+      jest.fn().mockImplementation((parts: string[]) => {
+        journal.push(
+          parts.join('?').includes('set_config')
+            ? 'délai de verrou'
+            : 'verrou utilisateur',
+        );
+        return Promise.resolve([]);
+      });
+
+    beforeEach(() => {
+      journal = [];
+      prisma.$queryRaw = recordSql();
+      prisma.ingredient.findFirst = record('lecture ingrédient', flour);
+      prisma.stock.findUnique = record('contrôle appartenance', ownedStock);
+      prisma.stock.create = record('création', ownedStock);
+      prisma.stock.update = record('modification', ownedStock);
+      prisma.stock.delete = record('suppression', ownedStock);
+    });
+
+    const newStock = {
+      ingredientId: 'ingredient-1',
+      quantity: 500,
+      unit: Unit.G,
+    };
+
+    it('création : contrôle de l’ingrédient avant la file, puis verrou, puis relecture (unité à jour), puis écriture', async () => {
+      await service.create('user-1', newStock);
+
+      expect(journal).toEqual([
+        'lecture ingrédient',
+        'délai de verrou',
+        'verrou utilisateur',
+        'lecture ingrédient',
+        'création',
+      ]);
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('modification : contrôle d’appartenance, puis verrou, puis écriture', async () => {
+      await service.update('user-1', 'stock-1', { quantity: 250 });
+
+      expect(journal).toEqual([
+        'contrôle appartenance',
+        'délai de verrou',
+        'verrou utilisateur',
+        'modification',
+      ]);
+      expect(prisma.stock.update).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'stock-1', userId: 'user-1' } }),
+      );
+    });
+
+    it('suppression : contrôle d’appartenance, puis verrou, puis écriture', async () => {
+      await service.remove('user-1', 'stock-1');
+
+      expect(journal).toEqual([
+        'contrôle appartenance',
+        'délai de verrou',
+        'verrou utilisateur',
+        'suppression',
+      ]);
+    });
+
+    it('dérive la clé de l’utilisateur du jeton', async () => {
+      await service.create('user-1', newStock);
+
+      const values = (prisma.$queryRaw.mock.calls[1] as unknown[]).slice(1);
+      expect(values).toHaveLength(1);
+      expect(String(values[0])).toContain('user-1');
+    });
+
+    it('création : ingrédient d’un autre utilisateur en 404, sans écriture', async () => {
+      prisma.ingredient.findFirst.mockResolvedValue(null);
+
+      await expect(service.create('user-1', newStock)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+    });
+
+    it('création : unité incompatible en 400 sans écriture', async () => {
+      await expect(
+        service.create('user-1', { ...newStock, unit: Unit.ML }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+    });
+
+    it('modification : stock d’un autre utilisateur en 403, sans transaction ni verrou', async () => {
+      prisma.stock.findUnique.mockResolvedValue({
+        ...ownedStock,
+        userId: 'someone-else',
+      });
+
+      await expect(
+        service.update('user-1', 'stock-1', { quantity: 250 }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('suppression : stock introuvable en 404, sans transaction ni verrou', async () => {
+      prisma.stock.findUnique.mockResolvedValue(null);
+
+      await expect(service.remove('user-1', 'missing')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('création : deux créations simultanées du même ingrédient, la seconde reçoit 409 « déjà en stock »', async () => {
+      prisma.stock.create.mockRejectedValue(prismaError('P2002'));
+
+      await expect(service.create('user-1', newStock)).rejects.toThrow(
+        new ConflictException('Cet ingrédient est déjà en stock'),
+      );
+    });
+
+    it('modification : ligne supprimée entre le contrôle et l’écriture en 409 (et non 500)', async () => {
+      prisma.stock.update.mockRejectedValue(prismaError('P2025'));
+
+      await expect(
+        service.update('user-1', 'stock-1', { quantity: 250 }),
+      ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+    });
+
+    it('suppression : ligne déjà supprimée entre le contrôle et l’écriture en 409 (et non 500)', async () => {
+      prisma.stock.delete.mockRejectedValue(prismaError('P2025'));
+
+      await expect(service.remove('user-1', 'stock-1')).rejects.toThrow(
+        new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+      );
+    });
+
+    it('interblocage PostgreSQL pendant la prise du verrou : 409, aucune écriture', async () => {
+      prisma.$queryRaw.mockRejectedValue(
+        Object.assign(new Error('deadlock detected'), {
+          name: 'DriverAdapterError',
+          cause: { originalCode: '40P01', kind: 'postgres' },
+        }),
+      );
+
+      await expect(service.create('user-1', newStock)).rejects.toThrow(
+        new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+      );
+      await expect(
+        service.update('user-1', 'stock-1', { quantity: 250 }),
+      ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+      await expect(service.remove('user-1', 'stock-1')).rejects.toThrow(
+        new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+      );
+
+      expect(prisma.stock.create).not.toHaveBeenCalled();
+      expect(prisma.stock.update).not.toHaveBeenCalled();
+      expect(prisma.stock.delete).not.toHaveBeenCalled();
+    });
+
+    it('autre erreur de base : relancée telle quelle', async () => {
+      const unexpected = prismaError('P2003');
+      prisma.stock.update.mockRejectedValue(unexpected);
+
+      await expect(
+        service.update('user-1', 'stock-1', { quantity: 250 }),
+      ).rejects.toBe(unexpected);
+    });
+  });
+
+  describe('file des écritures et attente de verrou (#142)', () => {
+    const lockTimeout = () =>
+      Object.assign(new Error('canceling statement due to lock timeout'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '55P03', kind: 'postgres' },
+      });
+    const expired = () =>
+      new Prisma.PrismaClientKnownRequestError('Transaction API error', {
+        code: 'P2028',
+        clientVersion: '7.8.0',
+      });
+
+    const input = { ingredientId: 'ingredient-1', quantity: 500, unit: Unit.G };
+    const writes = [
+      ['création', () => service.create('user-1', input)],
+      [
+        'modification',
+        () => service.update('user-1', 'stock-1', { quantity: 250 }),
+      ],
+      ['suppression', () => service.remove('user-1', 'stock-1')],
+    ] as const;
+
+    beforeEach(() => {
+      prisma.stock.findUnique.mockResolvedValue(ownedStock);
+      prisma.stock.create.mockResolvedValue(ownedStock);
+      prisma.stock.update.mockResolvedValue(ownedStock);
+      prisma.stock.delete.mockResolvedValue(ownedStock);
+    });
+
+    it.each(writes)(
+      '%s : passe par la file de l’utilisateur du jeton',
+      async (_name, write) => {
+        const run = jest.spyOn(queue, 'run');
+
+        await write();
+
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(run).toHaveBeenCalledWith('user-1', expect.any(Function));
+        expect(queue.trackedUsers).toBe(0);
+      },
+    );
+
+    it('création : ingrédient inconnu ou d’un autre utilisateur (404), la file n’est pas touchée', async () => {
+      const run = jest.spyOn(queue, 'run');
+      prisma.ingredient.findFirst.mockResolvedValue(null);
+
+      await expect(service.create('user-1', input)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'modification',
+        () => service.update('user-1', 'stock-1', { quantity: 250 }),
+      ],
+      ['suppression', () => service.remove('user-1', 'stock-1')],
+    ] as const)(
+      '%s : stock d’un autre utilisateur (403), la file n’est pas touchée',
+      async (_name, write) => {
+        const run = jest.spyOn(queue, 'run');
+        prisma.stock.findUnique.mockResolvedValue({
+          ...ownedStock,
+          userId: 'someone-else',
+        });
+
+        await expect(write()).rejects.toBeInstanceOf(ForbiddenException);
+
+        expect(run).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(writes)(
+      '%s : file pleine, refus immédiat sans transaction ni écriture',
+      async (_name, write) => {
+        jest
+          .spyOn(queue, 'run')
+          .mockRejectedValue(new StockQueueFullException());
+
+        await expect(write()).rejects.toBeInstanceOf(StockQueueFullException);
+
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.stock.create).not.toHaveBeenCalled();
+        expect(prisma.stock.update).not.toHaveBeenCalled();
+        expect(prisma.stock.delete).not.toHaveBeenCalled();
+      },
+    );
+
+    describe.each(writes)(
+      '%s : attente de verrou trop longue',
+      (_name, write) => {
+        it.each([
+          ['verrou de l’utilisateur (55P03)', lockTimeout],
+          ['transaction expirée (P2028)', expired],
+        ])('%s : 503, rien n’est écrit', async (_cause, makeError) => {
+          prisma.$queryRaw
+            .mockResolvedValueOnce([])
+            .mockRejectedValue(makeError());
+
+          const attempt = write();
+
+          await expect(attempt).rejects.toBeInstanceOf(StockBusyException);
+          await expect(attempt).rejects.toThrow(STOCK_BUSY_MESSAGE);
+          expect(prisma.stock.create).not.toHaveBeenCalled();
+          expect(prisma.stock.update).not.toHaveBeenCalled();
+          expect(prisma.stock.delete).not.toHaveBeenCalled();
+        });
+
+        it('la file est libérée : la demande suivante passe', async () => {
+          prisma.$queryRaw
+            .mockResolvedValueOnce([])
+            .mockRejectedValueOnce(lockTimeout());
+          await expect(write()).rejects.toBeInstanceOf(StockBusyException);
+
+          await expect(write()).resolves.not.toThrow();
+          expect(queue.trackedUsers).toBe(0);
+        });
+      },
+    );
+
+    it('le conflit d’unicité reste un 409 « déjà en stock » (inchangé)', async () => {
+      prisma.stock.create.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: '7.8.0',
+        }),
+      );
+
+      await expect(service.create('user-1', input)).rejects.toThrow(
+        new ConflictException('Cet ingrédient est déjà en stock'),
+      );
+    });
   });
 });

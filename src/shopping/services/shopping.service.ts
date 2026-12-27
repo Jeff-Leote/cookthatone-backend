@@ -9,8 +9,11 @@ import { Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import {
   compareIds,
-  rethrowConcurrencyConflict,
+  limitLockWait,
+  lockUserStock,
+  rethrowStockWriteFailure,
 } from '../../common/concurrency';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import { splitIntoWeeks, type Week } from '../week-split';
 import {
@@ -47,7 +50,10 @@ type ShoppingListWithItems = Prisma.ShoppingListGetPayload<{
 
 @Injectable()
 export class ShoppingService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly userWrites: UserWriteQueue,
+  ) {}
 
   findAll(userId: string) {
     return this.prisma.shoppingList.findMany({
@@ -372,54 +378,63 @@ export class ShoppingService {
   async validate(userId: string, id: string) {
     await this.ensureOwnedList(userId, id);
 
-    await this.prisma
-      .$transaction(async (tx) => {
-        // Atomically claim the list: only one concurrent validate() call can
-        // flip validated false -> true, since Postgres serializes concurrent
-        // UPDATEs on the same row. A losing call sees count 0 and knows
-        // another request already validated it, before any stock is touched.
-        const claimed = await tx.shoppingList.updateMany({
-          where: { id, validated: false },
-          data: { validated: true },
-        });
-        if (claimed.count === 0) {
-          throw new ConflictException(
-            'Cette liste de courses est déjà validée',
-          );
-        }
+    await this.userWrites.run(userId, () =>
+      this.prisma
+        .$transaction(async (tx) => {
+          await limitLockWait(tx);
 
-        // Lignes de stock touchées par identifiant d'ingrédient croissant :
-        // même ordre que le calendrier, donc aucun interblocage possible.
-        const items = (
-          await tx.shoppingItem.findMany({
-            where: { listId: id, checked: true },
-          })
-        ).sort((a, b) => compareIds(a.ingredientId, b.ingredientId));
-        const equivalences = await this.equivalencesOf(tx, items);
-
-        for (const item of items) {
-          const purchasedQuantity = Math.max(
-            0,
-            item.quantityNeeded - item.quantityInStock,
-          );
-          await this.addToStock(
-            tx,
-            userId,
-            item.ingredientId,
-            purchasedQuantity,
-            item.unit,
-            equivalences.get(item.ingredientId),
-          );
-          // On enregistre la quantité exacte ajoutée au stock, pour pouvoir
-          // l'annuler précisément si la liste est dévalidée plus tard (le
-          // stock peut avoir changé depuis, ex: consommation via le calendrier).
-          await tx.shoppingItem.update({
-            where: { id: item.id },
-            data: { purchasedQuantity },
+          // Atomically claim the list: only one concurrent validate() call can
+          // flip validated false -> true, since Postgres serializes concurrent
+          // UPDATEs on the same row. A losing call sees count 0 and knows
+          // another request already validated it, before any stock is touched.
+          const claimed = await tx.shoppingList.updateMany({
+            where: { id, validated: false },
+            data: { validated: true },
           });
-        }
-      })
-      .catch(rethrowConcurrencyConflict);
+          if (claimed.count === 0) {
+            throw new ConflictException(
+              'Cette liste de courses est déjà validée',
+            );
+          }
+
+          // Verrou de stock de l'utilisateur après celui de la liste (réclamée
+          // ci-dessus) : un repas ou une modification de stock simultanés
+          // attendent ici, puis lisent le stock à jour.
+          await lockUserStock(tx, userId);
+
+          // Lignes de stock touchées par identifiant d'ingrédient croissant :
+          // même ordre que le calendrier, donc aucun interblocage possible.
+          const items = (
+            await tx.shoppingItem.findMany({
+              where: { listId: id, checked: true },
+            })
+          ).sort((a, b) => compareIds(a.ingredientId, b.ingredientId));
+          const equivalences = await this.equivalencesOf(tx, items);
+
+          for (const item of items) {
+            const purchasedQuantity = Math.max(
+              0,
+              item.quantityNeeded - item.quantityInStock,
+            );
+            await this.addToStock(
+              tx,
+              userId,
+              item.ingredientId,
+              purchasedQuantity,
+              item.unit,
+              equivalences.get(item.ingredientId),
+            );
+            // On enregistre la quantité exacte ajoutée au stock, pour pouvoir
+            // l'annuler précisément si la liste est dévalidée plus tard (le
+            // stock peut avoir changé depuis, ex: consommation via le calendrier).
+            await tx.shoppingItem.update({
+              where: { id: item.id },
+              data: { purchasedQuantity },
+            });
+          }
+        })
+        .catch(rethrowStockWriteFailure),
+    );
 
     return this.findOne(userId, id);
   }
@@ -427,62 +442,72 @@ export class ShoppingService {
   async unvalidate(userId: string, id: string) {
     await this.ensureOwnedList(userId, id);
 
-    await this.prisma
-      .$transaction(async (tx) => {
-        // Même principe de claim atomique que validate(), en sens inverse.
-        const claimed = await tx.shoppingList.updateMany({
-          where: { id, validated: true },
-          data: { validated: false },
-        });
-        if (claimed.count === 0) {
-          throw new ConflictException(
-            "Cette liste de courses n'est pas validée",
-          );
-        }
+    await this.userWrites.run(userId, () =>
+      this.prisma
+        .$transaction(async (tx) => {
+          await limitLockWait(tx);
 
-        // Même ordre qu'à la validation et qu'au calendrier (voir validate).
-        const items = (
-          await tx.shoppingItem.findMany({
-            where: { listId: id, purchasedQuantity: { gt: 0 } },
-          })
-        ).sort((a, b) => compareIds(a.ingredientId, b.ingredientId));
-        const equivalences = await this.equivalencesOf(tx, items);
-
-        for (const item of items) {
-          const stock = await tx.stock.findUnique({
-            where: {
-              userId_ingredientId: { userId, ingredientId: item.ingredientId },
-            },
+          // Même principe de claim atomique que validate(), en sens inverse.
+          const claimed = await tx.shoppingList.updateMany({
+            where: { id, validated: true },
+            data: { validated: false },
           });
-          if (stock) {
-            const current = convertQuantity(
-              stock.quantity,
-              stock.unit,
-              item.unit,
-              equivalences.get(item.ingredientId),
+          if (claimed.count === 0) {
+            throw new ConflictException(
+              "Cette liste de courses n'est pas validée",
             );
-            if (current === null) {
-              throw new ConflictException(
-                `Le stock de cet ingrédient est en ${unitLabel(stock.unit)}, incompatible avec ${unitLabel(item.unit)} : corrige-le avant de dévalider la liste`,
-              );
-            }
-            const remaining = roundQuantity(current - item.purchasedQuantity);
-            if (remaining > 0) {
-              await tx.stock.update({
-                where: { id: stock.id },
-                data: { quantity: remaining, unit: item.unit },
-              });
-            } else {
-              await tx.stock.delete({ where: { id: stock.id } });
-            }
           }
-          await tx.shoppingItem.update({
-            where: { id: item.id },
-            data: { purchasedQuantity: 0 },
-          });
-        }
-      })
-      .catch(rethrowConcurrencyConflict);
+
+          // Même ordre qu'à la validation et qu'au calendrier (voir validate) :
+          // liste, puis verrou de stock de l'utilisateur, puis lignes triées.
+          await lockUserStock(tx, userId);
+
+          const items = (
+            await tx.shoppingItem.findMany({
+              where: { listId: id, purchasedQuantity: { gt: 0 } },
+            })
+          ).sort((a, b) => compareIds(a.ingredientId, b.ingredientId));
+          const equivalences = await this.equivalencesOf(tx, items);
+
+          for (const item of items) {
+            const stock = await tx.stock.findUnique({
+              where: {
+                userId_ingredientId: {
+                  userId,
+                  ingredientId: item.ingredientId,
+                },
+              },
+            });
+            if (stock) {
+              const current = convertQuantity(
+                stock.quantity,
+                stock.unit,
+                item.unit,
+                equivalences.get(item.ingredientId),
+              );
+              if (current === null) {
+                throw new ConflictException(
+                  `Le stock de cet ingrédient est en ${unitLabel(stock.unit)}, incompatible avec ${unitLabel(item.unit)} : corrige-le avant de dévalider la liste`,
+                );
+              }
+              const remaining = roundQuantity(current - item.purchasedQuantity);
+              if (remaining > 0) {
+                await tx.stock.update({
+                  where: { id: stock.id },
+                  data: { quantity: remaining, unit: item.unit },
+                });
+              } else {
+                await tx.stock.delete({ where: { id: stock.id } });
+              }
+            }
+            await tx.shoppingItem.update({
+              where: { id: item.id },
+              data: { purchasedQuantity: 0 },
+            });
+          }
+        })
+        .catch(rethrowStockWriteFailure),
+    );
 
     return this.findOne(userId, id);
   }

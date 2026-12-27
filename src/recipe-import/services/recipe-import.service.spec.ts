@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { Unit } from '@prisma/client';
 import { IngredientsService } from '../../ingredients/services/ingredients.service';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import type { PrismaService } from '../../prisma/services/prisma.service';
 import {
   UrlFetchNetworkError,
@@ -77,7 +78,10 @@ function setup() {
   const concurrency = new ImportConcurrencyService();
   const service = new RecipeImportService(
     fetcher as unknown as SafeUrlFetcherService,
-    new IngredientsService(prisma as unknown as PrismaService),
+    new IngredientsService(
+      prisma as unknown as PrismaService,
+      new UserWriteQueue(),
+    ),
     quota as unknown as ImportQuotaService,
     concurrency,
   );

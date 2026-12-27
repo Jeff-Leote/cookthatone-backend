@@ -9,8 +9,11 @@ import { Prisma, Unit } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import {
   compareIds,
-  rethrowConcurrencyConflict,
+  limitLockWait,
+  lockUserStock,
+  rethrowStockWriteFailure,
 } from '../../common/concurrency';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import { convertQuantity, roundQuantity, unitLabel } from '../../common/units';
 import { EmailService, StockDeficit } from '../../email/services/email.service';
@@ -53,6 +56,7 @@ export class CalendarService {
     private readonly prisma: PrismaService,
     private readonly emailService: EmailService,
     private readonly recipesService: RecipesService,
+    private readonly userWrites: UserWriteQueue,
   ) {}
 
   findWeek(userId: string, date?: Date) {
@@ -132,47 +136,61 @@ export class CalendarService {
       await this.recipesService.ensureOwnedRecipe(userId, actualRecipeId);
     }
 
-    const { updated, deficits } = await this.prisma
-      .$transaction(async (tx) => {
-        // L'écriture de l'entrée vient en premier : elle prend le verrou de
-        // ligne, donc une seconde demande sur le même repas attend la fin de
-        // celle-ci, puis relit des consommations déjà validées (un seul
-        // restitue, un seul consomme). Le résultat est celui de deux demandes
-        // successives.
-        const updated = await tx.calendarEntry
-          .update({
-            where: { id, userId },
-            data: {
-              done: willBeDone,
-              actualRecipeId,
-              validatedAt: willBeDone ? new Date() : null,
-            },
-            include: CALENDAR_ENTRY_INCLUDE,
-          })
-          .catch((error: unknown) => {
-            // Repas supprimé entre le contrôle d'appartenance et le verrou.
-            if (
-              error instanceof Prisma.PrismaClientKnownRequestError &&
-              error.code === RECORD_NOT_FOUND
-            ) {
-              throw new NotFoundException(
-                'Repas introuvable dans le calendrier',
-              );
-            }
-            throw error;
-          });
+    // Contrôles d'appartenance faits : la file par utilisateur ne retient que
+    // des demandes autorisées, et la transaction ne s'ouvre (et ne prend une
+    // connexion) qu'à son tour.
+    const { updated, deficits } = await this.userWrites.run(userId, () =>
+      this.prisma
+        .$transaction(async (tx) => {
+          // Délai d'attente des verrous borné dès le départ (voir `limitLockWait`).
+          await limitLockWait(tx);
 
-        const deficits = await this.moveStock(
-          tx,
-          userId,
-          id,
-          actualRecipeId,
-          entry.servings,
-        );
+          // L'écriture de l'entrée vient en premier : elle prend le verrou de
+          // ligne, donc une seconde demande sur le même repas attend la fin de
+          // celle-ci, puis relit des consommations déjà validées (un seul
+          // restitue, un seul consomme). Le résultat est celui de deux demandes
+          // successives.
+          const updated = await tx.calendarEntry
+            .update({
+              where: { id, userId },
+              data: {
+                done: willBeDone,
+                actualRecipeId,
+                validatedAt: willBeDone ? new Date() : null,
+              },
+              include: CALENDAR_ENTRY_INCLUDE,
+            })
+            .catch((error: unknown) => {
+              // Repas supprimé entre le contrôle d'appartenance et le verrou.
+              if (
+                error instanceof Prisma.PrismaClientKnownRequestError &&
+                error.code === RECORD_NOT_FOUND
+              ) {
+                throw new NotFoundException(
+                  'Repas introuvable dans le calendrier',
+                );
+              }
+              throw error;
+            });
 
-        return { updated, deficits };
-      })
-      .catch(rethrowConcurrencyConflict);
+          // Deuxième verrou, toujours après celui de l'entrée : un autre repas,
+          // une liste de courses ou une modification manuelle du même
+          // utilisateur attend ici au lieu de lire un stock sur le point de
+          // changer.
+          await lockUserStock(tx, userId);
+
+          const deficits = await this.moveStock(
+            tx,
+            userId,
+            id,
+            actualRecipeId,
+            entry.servings,
+          );
+
+          return { updated, deficits };
+        })
+        .catch(rethrowStockWriteFailure),
+    );
 
     if (deficits.length > 0) {
       const user = await this.prisma.user.findUnique({
@@ -196,7 +214,9 @@ export class CalendarService {
   // d'une base propre, que ce soit pour dévalider ou pour re-valider avec une
   // recette différente. À n'appeler qu'une fois le verrou de l'entrée pris
   // (voir `validate`), sinon deux appels simultanés liraient les mêmes
-  // consommations et restitueraient deux fois.
+  // consommations et restitueraient deux fois, puis celui de stock de
+  // l'utilisateur (`lockUserStock`), sinon un autre repas ou une autre liste
+  // lirait un stock sur le point de changer.
   //
   // Les lignes de stock sont parcourues par identifiant d'ingrédient croissant,
   // restitution et consommation d'un même ingrédient ensemble : deux

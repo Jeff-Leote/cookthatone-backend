@@ -7,6 +7,12 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/services/prisma.service';
+import {
+  limitLockWait,
+  lockUserStock,
+  rethrowStockWriteFailure,
+} from '../../common/concurrency';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import { convertQuantity, incompatibleUnitMessage } from '../../common/units';
 import { CreateStockDto } from '../dtos/create-stock.dto';
@@ -19,7 +25,10 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class StockService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly userWrites: UserWriteQueue,
+  ) {}
 
   findAll(userId: string, query: FindStockQueryDto) {
     return this.prisma.stock.findMany({
@@ -41,69 +50,108 @@ export class StockService {
     });
   }
 
+  // Création, modification et suppression passent par la file des écritures de
+  // stock de l'utilisateur, puis par une transaction qui prend d'abord le verrou
+  // de stock de l'utilisateur : une validation de repas ou de liste de courses
+  // simultanée n'écrase jamais la quantité saisie, et inversement. Le contrôle
+  // d'appartenance passe avant la file. L'ingrédient est relu après le verrou :
+  // son unité peut changer en même temps (changement d'unité d'un ingrédient).
   async create(userId: string, dto: CreateStockDto) {
-    const ingredient = await this.prisma.ingredient.findFirst({
+    const owned = await this.prisma.ingredient.findFirst({
       where: { id: dto.ingredientId, userId },
+      select: { id: true },
     });
-    if (!ingredient) {
+    if (!owned) {
       throw new NotFoundException('Ingrédient introuvable');
     }
 
-    // L'unité de l'ingrédient est définitive : le stock y est toujours
-    // enregistré, quelle que soit l'unité compatible saisie.
-    const quantity = convertQuantity(
-      dto.quantity,
-      dto.unit,
-      ingredient.defaultUnit,
-      ingredient.gramsPerTablespoon,
-    );
-    if (quantity === null) {
-      throw new BadRequestException(
-        incompatibleUnitMessage(
-          dto.unit,
-          ingredient.name,
-          ingredient.defaultUnit,
-        ),
-      );
-    }
-    if (quantity <= 0) {
-      throw new BadRequestException('La quantité est trop petite');
-    }
+    return this.userWrites.run(userId, () => this.createLocked(userId, dto));
+  }
 
-    try {
-      return await this.prisma.stock.create({
-        data: {
-          userId,
-          ingredientId: dto.ingredientId,
-          quantity,
-          unit: ingredient.defaultUnit,
-          expiresAt: dto.expiresAt,
-        },
-        include: { ingredient: true },
+  private createLocked(userId: string, dto: CreateStockDto) {
+    return this.prisma
+      .$transaction(async (tx) => {
+        await limitLockWait(tx);
+        await lockUserStock(tx, userId);
+
+        const ingredient = await tx.ingredient.findFirst({
+          where: { id: dto.ingredientId, userId },
+        });
+        if (!ingredient) {
+          throw new NotFoundException('Ingrédient introuvable');
+        }
+
+        // L'unité de l'ingrédient est définitive : le stock y est toujours
+        // enregistré, quelle que soit l'unité compatible saisie.
+        const quantity = convertQuantity(
+          dto.quantity,
+          dto.unit,
+          ingredient.defaultUnit,
+          ingredient.gramsPerTablespoon,
+        );
+        if (quantity === null) {
+          throw new BadRequestException(
+            incompatibleUnitMessage(
+              dto.unit,
+              ingredient.name,
+              ingredient.defaultUnit,
+            ),
+          );
+        }
+        if (quantity <= 0) {
+          throw new BadRequestException('La quantité est trop petite');
+        }
+
+        return tx.stock.create({
+          data: {
+            userId,
+            ingredientId: dto.ingredientId,
+            quantity,
+            unit: ingredient.defaultUnit,
+            expiresAt: dto.expiresAt,
+          },
+          include: { ingredient: true },
+        });
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === UNIQUE_CONSTRAINT_VIOLATION
+        ) {
+          throw new ConflictException('Cet ingrédient est déjà en stock');
+        }
+        return rethrowStockWriteFailure(error);
       });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === UNIQUE_CONSTRAINT_VIOLATION
-      ) {
-        throw new ConflictException('Cet ingrédient est déjà en stock');
-      }
-      throw error;
-    }
   }
 
   async update(userId: string, id: string, dto: UpdateStockDto) {
     await this.ensureOwnedStock(userId, id);
-    return this.prisma.stock.update({
-      where: { id },
-      data: dto,
-      include: { ingredient: true },
-    });
+    return this.userWrites.run(userId, () =>
+      this.prisma
+        .$transaction(async (tx) => {
+          await limitLockWait(tx);
+          await lockUserStock(tx, userId);
+          return tx.stock.update({
+            where: { id, userId },
+            data: dto,
+            include: { ingredient: true },
+          });
+        })
+        .catch(rethrowStockWriteFailure),
+    );
   }
 
   async remove(userId: string, id: string) {
     await this.ensureOwnedStock(userId, id);
-    await this.prisma.stock.delete({ where: { id } });
+    await this.userWrites.run(userId, () =>
+      this.prisma
+        .$transaction(async (tx) => {
+          await limitLockWait(tx);
+          await lockUserStock(tx, userId);
+          await tx.stock.delete({ where: { id, userId } });
+        })
+        .catch(rethrowStockWriteFailure),
+    );
   }
 
   private async ensureOwnedStock(userId: string, id: string) {
