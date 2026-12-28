@@ -55,7 +55,12 @@ npm run test:cov   # tests unitaires (Jest, mocks Prisma)
 npm run test:e2e   # tests e2e (Postgres + Redis locaux requis)
 ```
 
-1569 tests unitaires · 59 suites · 23 suites e2e (339 tests)
+1591 tests unitaires · 60 suites · 23 suites e2e (339 tests)
+
+Chaque suite e2e donne une adresse IP source différente à chaque requête (`X-Forwarded-For`) pour ne pas
+dépasser le limiteur de débit. Ses adresses sont `10.<préfixe>.x.y`, le préfixe étant attribué dans
+`test/support/test-ip.ts` ; une nouvelle suite y ajoute son entrée (préfixe libre, jamais d'adresse écrite
+à la main). `npm test` vérifie l'unicité des préfixes.
 
 ## Sécurité
 

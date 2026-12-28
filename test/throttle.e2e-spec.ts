@@ -5,14 +5,12 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { EmailService } from '../src/email/services/email.service';
+import { fixedIp } from './support/test-ip';
 
-// IP uniques par milliseconde : évite les interférences avec le TTL (60 s)
-// d'une exécution précédente sur le même environnement.
-const seed = Date.now();
-const oct2 = (seed >> 16) & 255;
-const oct3 = (seed >> 8) & 255;
-const IP_A = `10.${oct2}.${oct3}.1`;
-const IP_B = `10.${oct2}.${oct3}.2`;
+// IP propres à cette suite : les compteurs du limiteur sont en mémoire, dans
+// l'application créée par la suite, donc neufs à chaque exécution.
+const IP_A = fixedIp('throttle', 1);
+const IP_B = fixedIp('throttle', 2);
 
 describe('Limiteur de débit : trust proxy (e2e)', () => {
   let app: NestExpressApplication;

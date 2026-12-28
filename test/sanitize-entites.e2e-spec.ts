@@ -8,6 +8,7 @@ import { configureBodyParsers } from '../src/common/body-parsers';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { RedisService } from '../src/redis/services/redis.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 import { URL_FETCH_TRANSPORT } from '../src/url-fetcher/url-fetcher.constants';
 import type {
   TransportRequest,
@@ -94,8 +95,7 @@ describe('Texte libre sans entités HTML (e2e)', () => {
   };
 
   // Limiteurs de débit : une IP source distincte par requête (`trust proxy`).
-  let requestCount = 0;
-  const nextIp = () => `10.4.${requestCount >> 8}.${requestCount++ & 255}`;
+  const nextIp = ipSource('sanitize-entites');
   const auth = () => ({
     Authorization: `Bearer ${token}`,
     'X-Forwarded-For': nextIp(),

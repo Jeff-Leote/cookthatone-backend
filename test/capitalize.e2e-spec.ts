@@ -6,6 +6,7 @@ import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 
 // supertest type ses réponses en `any` : un seul cast, centralisé ici.
 function body<T>(res: request.Response): T {
@@ -43,10 +44,10 @@ describe('Majuscule initiale (e2e)', () => {
 
   // Le limiteur global tolère 30 requêtes par minute et par IP : chaque requête
   // porte une IP source distincte pour que cette suite ne le déclenche pas.
-  let requestCount = 0;
+  const nextIp = ipSource('capitalize');
   const auth = () => ({
     Authorization: `Bearer ${token}`,
-    'X-Forwarded-For': `10.2.${requestCount >> 8}.${requestCount++ & 255}`,
+    'X-Forwarded-For': nextIp(),
   });
 
   beforeAll(async () => {

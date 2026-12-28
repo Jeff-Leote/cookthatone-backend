@@ -6,6 +6,7 @@ import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 import {
   HTTP_URL_MAX_LENGTH,
   httpUrlMessage,
@@ -49,10 +50,10 @@ describe('Recettes : adresse de la source (e2e)', () => {
   // Le limiteur global tolère 30 requêtes par minute et par IP : chaque requête
   // authentifiée porte une IP source distincte (voir `trust proxy` plus bas)
   // pour que le nombre de cas de cette suite ne le déclenche pas.
-  let requestCount = 0;
+  const nextIp = ipSource('recipes-source-url');
   const auth = () => ({
     Authorization: `Bearer ${token}`,
-    'X-Forwarded-For': `10.1.${requestCount >> 8}.${requestCount++ & 255}`,
+    'X-Forwarded-For': nextIp(),
   });
 
   beforeAll(async () => {
