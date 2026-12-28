@@ -4,6 +4,7 @@ import { ValidationPipe } from '@nestjs/common';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { configureBodyParsers } from './common/body-parsers';
+import { corsOptions } from './common/cors';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -44,9 +45,7 @@ async function bootstrap() {
     app.use(helmet());
   }
 
-  app.enableCors({
-    origin: process.env.CORS_ORIGIN?.split(',') ?? ['http://localhost:3001'],
-  });
+  app.enableCors(corsOptions());
 
   await app.listen(process.env.PORT ?? 3000);
 }
