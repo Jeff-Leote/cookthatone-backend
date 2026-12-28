@@ -8,6 +8,7 @@ import { configureBodyParsers } from '../src/common/body-parsers';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { RedisService } from '../src/redis/services/redis.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 
 // supertest type ses réponses en `any` : un seul cast, centralisé ici.
 function body<T>(res: request.Response): T {
@@ -59,8 +60,7 @@ describe('Longueur des textes libres (e2e)', () => {
   };
 
   // Limiteurs de débit : une IP source distincte par requête (`trust proxy`).
-  let requestCount = 0;
-  const nextIp = () => `10.5.${requestCount >> 8}.${requestCount++ & 255}`;
+  const nextIp = ipSource('length-limits');
   const auth = () => ({
     Authorization: `Bearer ${token}`,
     'X-Forwarded-For': nextIp(),

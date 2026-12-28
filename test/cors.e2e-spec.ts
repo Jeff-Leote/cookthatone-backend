@@ -6,6 +6,7 @@ import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { corsOptions } from '../src/common/cors';
 import { EmailService } from '../src/email/services/email.service';
+import { fixedIp } from './support/test-ip';
 
 const ALLOWED_ORIGIN = 'https://app.example.test';
 const OTHER_ALLOWED_ORIGIN = 'https://autre.example.test';
@@ -13,8 +14,8 @@ const FOREIGN_ORIGIN = 'https://inconnu.example.test';
 
 // Plage d'IP propre à cette suite (`trust proxy`) : le compteur du limiteur
 // de débit est en mémoire, mais une IP fixe évite tout recoupement.
-const IP_LIMITED = '10.14.0.1';
-const IP_NORMAL = '10.14.0.2';
+const IP_LIMITED = fixedIp('cors', 1);
+const IP_NORMAL = fixedIp('cors', 2);
 
 describe('CORS : en-têtes exposés (e2e)', () => {
   let app: NestExpressApplication;

@@ -7,12 +7,13 @@ import type { Response } from 'supertest';
 import { AppModule } from '../src/app.module';
 import { RATE_LIMIT_MESSAGE } from '../src/common/messages';
 import { EmailService } from '../src/email/services/email.service';
+import { fixedIp } from './support/test-ip';
 
 // Plage d'IP propre à cette suite (`trust proxy`) : les compteurs du limiteur
 // sont en mémoire, une IP fixe par scénario évite tout recoupement.
-const IP_GLOBAL = '10.16.0.1';
-const IP_AUTH = '10.16.0.2';
-const IP_EMAIL = '10.16.0.3';
+const IP_GLOBAL = fixedIp('limiteur-message', 1);
+const IP_AUTH = fixedIp('limiteur-message', 2);
+const IP_EMAIL = fixedIp('limiteur-message', 3);
 
 describe('Limiteur de débit : message en français (e2e)', () => {
   let app: NestExpressApplication;

@@ -9,6 +9,7 @@ import { MAX_INGREDIENTS, MAX_STEPS } from '../src/common/limits';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { RedisService } from '../src/redis/services/redis.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 
 // supertest type ses réponses en `any` : un seul cast, centralisé ici.
 function body<T>(res: request.Response): T {
@@ -58,8 +59,7 @@ describe('Plafond des lignes d’une recette (e2e)', () => {
   };
 
   // Limiteurs de débit : une IP source distincte par requête (`trust proxy`).
-  let requestCount = 0;
-  const nextIp = () => `10.15.${requestCount >> 8}.${requestCount++ & 255}`;
+  const nextIp = ipSource('plafond-lignes-recette');
   const auth = () => ({
     Authorization: `Bearer ${token}`,
     'X-Forwarded-For': nextIp(),

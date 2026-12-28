@@ -6,6 +6,7 @@ import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 import {
   CONCURRENT_OPERATION_MESSAGE,
   STOCK_BUSY_MESSAGE,
@@ -68,8 +69,7 @@ describe('Écritures de stock simultanées d’un même utilisateur (e2e)', () =
 
   // Le limiteur global tolère 30 requêtes par minute et par IP : chaque requête
   // porte une IP source distincte pour que cette suite ne le déclenche pas.
-  let requestCount = 0;
-  const nextIp = () => `10.8.${requestCount >> 8}.${requestCount++ & 255}`;
+  const nextIp = ipSource('ecritures-stock-simultanees');
   const as = (token: string) => ({
     Authorization: `Bearer ${token}`,
     'X-Forwarded-For': nextIp(),
