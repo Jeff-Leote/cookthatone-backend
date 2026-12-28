@@ -12,6 +12,7 @@ import { IngredientsService } from '../../ingredients/services/ingredients.servi
 import { UserWriteQueue } from '../../common/user-write-queue';
 import type { PrismaService } from '../../prisma/services/prisma.service';
 import { RecipesService } from '../../recipes/services/recipes.service';
+import { normalizeIngredientName } from '../parsers/catalog-matcher';
 import type { RedisService } from '../../redis/services/redis.service';
 import type { ConfirmImportDto } from '../dtos/confirm-import.dto';
 import { ImportBusyException } from '../filters/import-busy.exception';
@@ -46,10 +47,15 @@ interface State {
   recipes: RecipeRow[];
 }
 
+// Comme la vraie erreur de l'adaptateur : le détail de la base contient la clé
+// normalisée du nom, qui ne doit jamais atteindre les journaux ni la réponse.
+const DB_DETAIL =
+  'Key (user_id, ingredient_match_key(name))=(user-1, oeuf) already exists.';
 const uniqueViolation = () =>
   new Prisma.PrismaClientKnownRequestError('doublon', {
     code: 'P2002',
     clientVersion: 'test',
+    meta: { driverAdapterError: { cause: { detail: DB_DETAIL } } },
   });
 
 // Base factice transactionnelle : `$transaction` travaille sur une copie et ne
@@ -99,8 +105,13 @@ class FakeDatabase {
             this.beforeIngredientInsert(state, insertAttempts());
             const rows: IngredientRow[] = [];
             for (const item of data) {
+              // Comme l'index unique de la base : même utilisateur et même clé
+              // normalisée (casse, accents, « œ », pluriel simple).
               const clash = state.ingredients.some(
-                (row) => row.userId === item.userId && row.name === item.name,
+                (row) =>
+                  row.userId === item.userId &&
+                  normalizeIngredientName(row.name) ===
+                    normalizeIngredientName(item.name),
               );
               if (clash) return Promise.reject(uniqueViolation());
               const row = {
@@ -902,6 +913,72 @@ describe('RecipeImportConfirmService', () => {
       expect(
         db.committed.ingredients.filter((i) => i.name === 'Lait'),
       ).toHaveLength(1);
+    });
+
+    it('quasi-doublon : « Œuf » demandé pendant que « Oeuf » est créé ailleurs, la relance réutilise « Oeuf »', async () => {
+      const { db, service } = setup();
+      db.beforeIngredientInsert = (state, attempt) => {
+        if (attempt === 1) {
+          db.committed.ingredients.push(row('ing-concurrent', 'Oeuf', Unit.G));
+          state.ingredients.push(row('ing-concurrent', 'Oeuf', Unit.G));
+        }
+      };
+
+      const result = await service.confirm(
+        USER,
+        draft([line({ name: 'Œuf' }, 2, Unit.G)]),
+      );
+
+      expect(db.prisma.$transaction).toHaveBeenCalledTimes(2);
+      expect(result.createdIngredients).toEqual([]);
+      expect(result.recipeIngredients[0].ingredientId).toBe('ing-concurrent');
+      expect(db.committed.ingredients.map((i) => i.name)).toEqual(['Oeuf']);
+      expectNothingOutsideTransaction(db);
+    });
+
+    it('quasi-doublon déjà au catalogue : « Œuf » réutilise « Oeuf » du premier coup, sans relance', async () => {
+      const { db, service } = setup();
+      db.committed.ingredients.push(row('ing-oeuf', 'Oeuf', Unit.G));
+
+      const result = await service.confirm(
+        USER,
+        draft([
+          line({ name: 'Œuf' }, 1, Unit.G),
+          line({ name: 'oeufs' }, 2, Unit.G),
+        ]),
+      );
+
+      expect(db.prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(result.createdIngredients).toEqual([]);
+      expect(result.recipeIngredients).toHaveLength(1);
+      expect(result.recipeIngredients[0]).toMatchObject({
+        ingredientId: 'ing-oeuf',
+        quantity: 3,
+      });
+      expect(db.committed.ingredients).toHaveLength(1);
+    });
+
+    it('quasi-doublon qui revient au deuxième passage : 409 sans le détail de la base ni le nom dans les journaux', async () => {
+      const { db, service } = setup();
+      // Un ingrédient de même clé réapparaît à chaque tentative sans figurer au
+      // catalogue lu : la clé de la base le refuse toujours.
+      db.beforeIngredientInsert = (state) => {
+        state.ingredients.push(row('ing-concurrent', 'Oeufs', Unit.G));
+      };
+
+      const error: unknown = await service
+        .confirm(USER, draft([line({ name: 'Œuf' }, 1, Unit.G)]))
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ConflictException);
+      const exposed = JSON.stringify(
+        (error as ConflictException).getResponse(),
+      );
+      expect(exposed).not.toContain('match_key');
+      expect(exposed.toLowerCase()).not.toContain('oeuf');
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).not.toContain('match_key');
+      expect(logged.toLowerCase()).not.toContain('oeuf');
     });
 
     it('répond 409 avec un message français au deuxième échec, sans rien enregistrer ni vider le cache', async () => {

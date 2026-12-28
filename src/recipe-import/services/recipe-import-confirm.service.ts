@@ -78,9 +78,10 @@ export class RecipeImportConfirmService {
             TRANSACTION_OPTIONS,
           );
         } catch (error) {
-          // Deux confirmations simultanées qui créent le même nom : la seconde
-          // échoue sur l'unicité (insensible à la casse depuis #82), puis
-          // retrouve l'ingrédient de la première au deuxième passage.
+          // Deux confirmations simultanées qui créent le même ingrédient (même
+          // nom, ou quasi-doublon : casse, accents, « œ », pluriel simple) : la
+          // seconde échoue sur l'unicité, puis le rapprochement par clé
+          // normalisée retrouve l'ingrédient de la première au deuxième passage.
           if (isPrismaError(error, UNIQUE_CONSTRAINT_VIOLATION)) {
             if (attempt < MAX_ATTEMPTS) continue;
             throw new ConflictException(IMPORT_MESSAGES.confirmConflict);

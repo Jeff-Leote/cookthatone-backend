@@ -1117,4 +1117,134 @@ describe('IngredientsService', () => {
       ).rejects.toThrow(new NotFoundException('Ingrédient introuvable'));
     });
   });
+
+  // Quasi-doublons (#145) : la règle vient de l'index unique de la base, qui lève
+  // la même erreur P2002 qu'un doublon exact. Le service la traduit en 409 sans
+  // jamais refaire le contrôle ni laisser passer le détail de la base.
+  describe('quasi-doublons (#145)', () => {
+    const DB_DETAIL =
+      'Key (user_id, ingredient_match_key(name))=(user-1, oeuf) already exists.';
+    const nearDuplicate = () =>
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: '7.8.0',
+        meta: { driverAdapterError: { cause: { detail: DB_DETAIL } } },
+      });
+    const expectCleanConflict = async (attempt: Promise<unknown>) => {
+      const error: unknown = await attempt.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ConflictException);
+      const message = JSON.stringify(
+        (error as ConflictException).getResponse(),
+      );
+      expect(message).toContain('Cet ingrédient existe déjà');
+      expect(message).not.toContain('match_key');
+      expect(message).not.toContain('oeuf');
+    };
+
+    it('création : « Œuf » refusé en 409 quand la base y voit « Oeuf », sans détail de la base', async () => {
+      prisma.ingredient.create.mockRejectedValue(nearDuplicate());
+
+      await expectCleanConflict(
+        service.create('user-1', { name: 'Œuf', defaultUnit: Unit.PIECE }),
+      );
+      // Le contrôle est celui de la base : le service ne lit pas le catalogue.
+      expect(prisma.ingredient.findMany).not.toHaveBeenCalled();
+    });
+
+    it('renommage : « Riz » vers « Tomates » refusé en 409 quand « Tomate » existe', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'Riz',
+      });
+      prisma.ingredient.update.mockRejectedValue(nearDuplicate());
+
+      await expectCleanConflict(
+        service.update('user-1', 'ingredient-1', { name: 'Tomates' }),
+      );
+    });
+
+    it('renommage avec changement d’unité : 409 sans détail de la base', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'Riz',
+        defaultUnit: Unit.G,
+      });
+      prisma.ingredient.update.mockRejectedValue(nearDuplicate());
+
+      await expectCleanConflict(
+        service.update('user-1', 'ingredient-1', {
+          name: 'Tomates',
+          defaultUnit: Unit.KG,
+        }),
+      );
+    });
+
+    it('renommage : « Creme » vers « Crème » sur la même ligne est écrit sans erreur', async () => {
+      prisma.ingredient.findUnique.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'Creme',
+      });
+      prisma.ingredient.update.mockResolvedValue({
+        ...ownedIngredient,
+        name: 'Crème',
+      });
+
+      const result = await service.update('user-1', 'ingredient-1', {
+        name: 'Crème',
+      });
+
+      expect(result.name).toBe('Crème');
+      expect(prisma.ingredient.update).toHaveBeenCalledWith({
+        where: { id: 'ingredient-1' },
+        data: { name: 'Crème' },
+      });
+    });
+
+    it('import : « Œuf » rapproché de « Oeuf » du catalogue, rien n’est créé', async () => {
+      const oeuf = {
+        id: 'ing-oeuf',
+        userId: 'user-1',
+        name: 'Oeuf',
+        defaultUnit: Unit.PIECE,
+        gramsPerTablespoon: null,
+      };
+      const tx = {
+        ingredient: {
+          findMany: jest.fn().mockResolvedValue([oeuf]),
+          createManyAndReturn: jest.fn(),
+        },
+      };
+
+      const result = await service.findOrCreateManyWithTx(
+        tx as unknown as Parameters<typeof service.findOrCreateManyWithTx>[0],
+        'user-1',
+        [
+          { name: 'Œuf', defaultUnit: Unit.PIECE },
+          { name: 'oeufs', defaultUnit: Unit.PIECE },
+        ],
+      );
+
+      expect(result.ingredients).toEqual([oeuf, oeuf]);
+      expect(result.created).toEqual([]);
+      expect(tx.ingredient.createManyAndReturn).not.toHaveBeenCalled();
+    });
+
+    it('import : la violation de l’index sur un quasi-doublon concurrent remonte telle quelle pour la relance', async () => {
+      const conflict = nearDuplicate();
+      const tx = {
+        ingredient: {
+          findMany: jest.fn().mockResolvedValue([]),
+          createManyAndReturn: jest.fn().mockRejectedValue(conflict),
+        },
+      };
+
+      await expect(
+        service.findOrCreateManyWithTx(
+          tx as unknown as Parameters<typeof service.findOrCreateManyWithTx>[0],
+          'user-1',
+          [{ name: 'Œuf', defaultUnit: Unit.PIECE }],
+        ),
+      ).rejects.toBe(conflict);
+    });
+  });
 });
