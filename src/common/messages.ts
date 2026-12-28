@@ -13,3 +13,9 @@ export const STOCK_BUSY_MESSAGE =
 // Trop d'opérations de stock d'un même utilisateur sont déjà en cours ou en file.
 export const STOCK_QUEUE_FULL_MESSAGE =
   "Trop d'opérations de stock sont en cours, réessaie dans un instant";
+
+// Un même visiteur a dépassé une limite de débit (globale ou propre à une route
+// sensible). Pas de durée annoncée : elle varie selon la limite (1 ou 15 minutes),
+// l'en-tête `Retry-After` donne le délai exact.
+export const RATE_LIMIT_MESSAGE =
+  'Trop de requêtes en peu de temps : réessaie dans un moment';
