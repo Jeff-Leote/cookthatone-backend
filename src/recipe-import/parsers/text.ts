@@ -1,4 +1,5 @@
 import sanitizeHtml from 'sanitize-html';
+import { normalizeText } from '../../common/normalize-text';
 
 const SANITIZE_OPTIONS = { allowedTags: [], allowedAttributes: {} };
 
@@ -97,7 +98,9 @@ function truncate(text: string, maxLength: number): string {
   const last = cut.charCodeAt(cut.length - 1);
   // Ne coupe pas une paire de substituts en deux.
   if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-  return cut.trimEnd();
+  // La coupe peut tomber au milieu d'un drapeau (tags sans U+E007F) ou d'un
+  // emoji joint : on repasse la normalisation pour que le résultat soit stable.
+  return normalizeText(cut).trimEnd();
 }
 
 export interface CleanTextOptions {
@@ -107,8 +110,9 @@ export interface CleanTextOptions {
 
 /**
  * Rend un texte venu d'une page web exploitable comme donnée : balisage retiré,
- * entités décodées, caractères invisibles ou de contrôle retirés, espaces
- * normalisés, longueur bornée. Une valeur qui n'est pas une chaîne donne ''.
+ * entités décodées, caractères invisibles ou de contrôle remplacés par une
+ * espace, forme NFC, espaces normalisés, longueur bornée. Une valeur qui n'est
+ * pas une chaîne donne ''.
  */
 export function cleanText(
   value: unknown,
@@ -119,7 +123,10 @@ export function cleanText(
   // Borne l'entrée avant toute expression régulière : le reste serait rejeté de
   // toute façon, et le coût du retrait du balisage dépend de la taille.
   let text = removeMarkup(value.slice(0, maxLength * 2 + 200));
-  text = stripForbiddenChars(text);
+  // Les invisibles sont déjà devenus des espaces : reste la forme NFC, avant le
+  // calcul des espaces et de la longueur (NFC peut allonger un texte). Le texte
+  // rendu est ainsi inchangé par `sanitizeText`, appliqué ensuite à la création.
+  text = normalizeText(stripForbiddenChars(text));
   if (options.multiline) {
     text = text
       .split('\n')

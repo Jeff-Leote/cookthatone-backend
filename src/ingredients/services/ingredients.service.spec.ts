@@ -805,6 +805,34 @@ describe('IngredientsService', () => {
       ]);
     });
 
+    it('crée un nom reçu en forme décomposée dans sa forme composée (NFC) et sans caractère nul (#140)', async () => {
+      await service.findOrCreateManyWithTx(asClient(), 'user-1', [
+        { name: 'cre\u0300me', defaultUnit: Unit.G },
+        { name: 'sa\u0000el', defaultUnit: Unit.G },
+      ]);
+
+      expect(tx.ingredient.createManyAndReturn).toHaveBeenCalledWith({
+        data: [
+          { userId: 'user-1', name: 'Crème', defaultUnit: Unit.G },
+          { userId: 'user-1', name: 'Sael', defaultUnit: Unit.G },
+        ],
+      });
+    });
+
+    it('réutilise un ingrédient enregistré en forme composée quand la demande est décomposée (#140)', async () => {
+      const creme = { ...farine, id: 'ing-creme', name: 'Crème' };
+      tx.ingredient.findMany.mockResolvedValue([creme]);
+
+      const result = await service.findOrCreateManyWithTx(
+        asClient(),
+        'user-1',
+        [{ name: 'Cre\u0300me', defaultUnit: Unit.G }],
+      );
+
+      expect(result.ingredients).toEqual([creme]);
+      expect(tx.ingredient.createManyAndReturn).not.toHaveBeenCalled();
+    });
+
     it('ne crée qu’un ingrédient pour deux noms qui se rapprochent, avec l’unité de la première ligne', async () => {
       const result = await service.findOrCreateManyWithTx(
         asClient(),

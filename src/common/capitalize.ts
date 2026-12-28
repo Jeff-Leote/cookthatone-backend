@@ -1,9 +1,12 @@
-// Règle de casse des titres de recette et des noms d'ingrédient : espaces
-// normalisés, première lettre en majuscule, reste du texte inchangé (un nom
-// propre ou un sigle n'est jamais mis en minuscule). Utilisée par le décorateur
+import { normalizeText } from './normalize-text';
+
+// Règle de casse des titres de recette et des noms d'ingrédient : texte en forme
+// NFC sans caractère de contrôle (voir `normalizeText`), espaces normalisés,
+// première lettre en majuscule, reste du texte inchangé (un nom propre ou un
+// sigle n'est jamais mis en minuscule). Utilisée par le décorateur
 // `@Capitalize()` ; destinée aussi à l'import de recette par URL.
 export function capitalizeFirst(value: string): string {
-  const text = value.trim().replace(/\s+/g, ' ');
+  const text = normalizeText(value).trim().replace(/\s+/g, ' ');
   if (text === '') {
     return text;
   }
@@ -16,5 +19,7 @@ export function capitalizeFirst(value: string): string {
   if (Array.from(upper).length !== 1) {
     return text;
   }
-  return upper + text.slice(first.length);
+  // Une majuscule peut se composer avec l'accent combinant qui la suit : on
+  // renormalise le résultat pour qu'il reste en forme NFC.
+  return normalizeText(upper + text.slice(first.length));
 }

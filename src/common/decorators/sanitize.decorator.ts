@@ -1,5 +1,6 @@
 import { Transform } from 'class-transformer';
 import sanitizeHtml from 'sanitize-html';
+import { normalizeText } from '../normalize-text';
 
 const ENTITES: Record<string, string> = {
   '&amp;': '&',
@@ -15,20 +16,30 @@ const PASSES_MAX = 10;
 // « & » saisis pour que le texte traverse le nettoyeur à l'identique, puis on
 // décode en une seule passe (jamais deux remplacements successifs : « &amp;lt; »
 // serait décodé deux fois).
+//
+// Le texte d'entrée est déjà normalisé (voir `sanitizeText`) ; on le normalise
+// de nouveau en sortie, car le retrait d'une balise ou d'un invisible peut
+// rapprocher une lettre et un accent combinant qui, écrits côte à côte, ne
+// sont plus en forme NFC.
 function nettoyerUnePasse(texte: string): string {
   const html = sanitizeHtml(texte.replace(/&/g, '&amp;'), {
     allowedTags: [],
     allowedAttributes: {},
   });
-  return html.replace(/&(?:amp|lt|gt);/g, (entite) => ENTITES[entite]).trim();
+  return normalizeText(
+    html.replace(/&(?:amp|lt|gt);/g, (entite) => ENTITES[entite]),
+  ).trim();
 }
 
-// Retire tout balisage HTML d'un texte libre et rend du texte brut. Le retrait
-// d'une balise peut rapprocher deux « < » ou « > » isolés et en reformer une :
-// on recommence jusqu'à ce que le texte ne change plus, donc le résultat ne
-// contient jamais de début de balise.
+// Retire tout balisage HTML d'un texte libre et rend du texte brut, en forme
+// NFC et sans caractère de contrôle (voir `normalizeText`). La normalisation
+// précède le retrait du balisage : certains caractères deviennent des lettres
+// ASCII en NFC (le signe kelvin U+212A donne « K »), donc « <K » ne doit pas
+// naître après coup. Le retrait d'une balise peut rapprocher deux « < » ou « > »
+// isolés et en reformer une : on recommence jusqu'à ce que le texte ne change
+// plus, donc le résultat ne contient jamais de début de balise.
 export function sanitizeText(valeur: string): string {
-  let courant = valeur;
+  let courant = normalizeText(valeur);
   for (let i = 0; i < PASSES_MAX; i++) {
     const suivant = nettoyerUnePasse(courant);
     if (suivant === courant || !suivant.includes('<')) return suivant;
