@@ -4,10 +4,35 @@ import { extractSteps } from './steps';
 import { cleanText } from './text';
 
 // Entrées hostiles : le temps de calcul ne doit pas dépendre de la taille de la
-// page (2 Mo au plus). Sur une machine de développement, chaque cas dure moins de
-// 150 ms ; avant le plafonnement des entrées, ils duraient de 1,5 s à plus de 80 s.
-// Le seuil est large pour ne pas être fragile sur une CI chargée.
-const MAX_MS = 500;
+// page (2 Mo au plus). Avant le plafonnement des entrées, les cas ci-dessous
+// duraient de 1,5 s à plus de 80 s ; une fois chauffés, ils durent de 0,05 à
+// 115 ms sur une machine de développement.
+//
+// Un seuil en millisecondes n'est pas fiable : sous charge (suite complète, CI
+// partagée), la même exécution est de 3 à 10 fois plus lente. La mesure est donc
+// relative : chaque entrée hostile est chronométrée avec une entrée normale de
+// même taille, dans le même test, en alternance (la charge touche les deux de la
+// même façon), après un échauffement, et on compare les médianes de plusieurs
+// exécutions (un pic isolé ne compte pas).
+//   - RATIO : l'entrée hostile peut coûter plus cher qu'une entrée normale (le
+//     retrait de balises « <br » jamais fermées lit environ 100 caractères par
+//     « < », soit 30 fois le coût d'un texte sans balise ; 6 fois pour les 250
+//     étapes de 8 Ko, qui passent toutes par sanitize-html). 150 laisse une marge
+//     de 5 sur le pire rapport mesuré, alors qu'un temps quadratique fait un
+//     rapport de plusieurs milliers.
+//   - REF_FLOOR_MS : évite qu'une référence de quelques microsecondes, plus
+//     sensible au bruit du minuteur, ne rende le budget dérisoire.
+//   - GUARD_MS : garde-fou absolu, volontairement large. Il attrape ce que le
+//     rapport ne voit pas : un défaut commun à l'entrée hostile et à l'entrée
+//     normale (par exemple un plafond retiré dans une fonction partagée).
+const RATIO = 150;
+const REF_FLOOR_MS = 1;
+const GUARD_MS = 5000;
+const RUNS = 5;
+
+// Les mesures répétées sous charge peuvent dépasser les 5 s par défaut de Jest ;
+// un code synchrone ne peut de toute façon pas être interrompu par ce délai.
+jest.setTimeout(60_000);
 
 function elapsed(fn: () => void): number {
   const start = process.hrtime.bigint();
@@ -15,8 +40,41 @@ function elapsed(fn: () => void): number {
   return Number(process.hrtime.bigint() - start) / 1e6;
 }
 
-function expectFast(fn: () => void, maxMs = MAX_MS): void {
-  expect(elapsed(fn)).toBeLessThan(maxMs);
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+// Texte normal (lignes de recette) de la longueur demandée : la référence d'une
+// entrée hostile de même taille. Les entrées sont construites hors de la mesure.
+// Dans une page, on sépare par des espaces : un saut de ligne s'y écrit « \n »
+// et la page de référence dépasserait les 2 Mo.
+function normalText(length: number, separator = '\n'): string {
+  const line = `Mélanger la pâte avec les œufs.${separator}`;
+  return line.repeat(Math.ceil(length / line.length)).slice(0, length);
+}
+
+function expectBounded<T>(
+  analyse: (input: T) => unknown,
+  hostile: T,
+  reference: T,
+): void {
+  // Échauffement (JIT), écarté de la médiane. S'il dépasse déjà le garde-fou, on
+  // s'arrête là : répéter une analyse de plusieurs secondes serait sans objet.
+  expect(elapsed(() => analyse(hostile))).toBeLessThan(GUARD_MS);
+  elapsed(() => analyse(reference));
+
+  const hostileRuns: number[] = [];
+  const referenceRuns: number[] = [];
+  for (let run = 0; run < RUNS; run++) {
+    hostileRuns.push(elapsed(() => analyse(hostile)));
+    referenceRuns.push(elapsed(() => analyse(reference)));
+  }
+  const hostileMs = median(hostileRuns);
+  const referenceMs = median(referenceRuns);
+
+  expect(hostileMs).toBeLessThan(GUARD_MS);
+  expect(hostileMs).toBeLessThan(RATIO * Math.max(referenceMs, REF_FLOOR_MS));
 }
 
 const MAX_PAGE = 2 * 1024 * 1024;
@@ -35,13 +93,16 @@ function analyse(html: string) {
   return buildRecipeDraft(recipe, 'https://exemple.fr/r', []);
 }
 
-// Construit la page hors de la mesure, puis chronomètre l'analyse seule.
-function expectAnalysisFast(
+// Construit les pages hors de la mesure, puis chronomètre l'analyse seule.
+function expectAnalysisBounded(
   fields: Record<string, unknown>,
-  maxMs = MAX_MS,
+  referenceFields: Record<string, unknown>,
 ): void {
-  const html = page(fields);
-  expectFast(() => analyse(html), maxMs);
+  expectBounded(analyse, page(fields), page(referenceFields));
+}
+
+function draftOf(recipe: Record<string, unknown>) {
+  return buildRecipeDraft(recipe, 'https://exemple.fr/', []);
 }
 
 describe('entrées hostiles : durée bornée', () => {
@@ -57,7 +118,7 @@ describe('entrées hostiles : durée bornée', () => {
       ['800 Ko de « <b>x</b> » par ligne', '<b>x</b>\n'.repeat(100000)],
       ['1 Mo de « &amp; »', '&amp;'.repeat(200000)],
     ])('extractSteps : %s', (_label, text) => {
-      expectFast(() => extractSteps(text));
+      expectBounded(extractSteps, text, normalText(text.length));
     });
 
     it.each([
@@ -66,11 +127,11 @@ describe('entrées hostiles : durée bornée', () => {
       ['<b>', 202000],
       ['<', 202000],
     ])('cleanText avec une grande borne : %j répété', (unit, maxLength) => {
-      expectFast(() =>
-        cleanText(
-          unit.repeat(Math.ceil((maxLength * 4) / unit.length)),
-          maxLength,
-        ),
+      const hostile = unit.repeat(Math.ceil((maxLength * 4) / unit.length));
+      expectBounded(
+        (text) => cleanText(text, maxLength),
+        hostile,
+        normalText(hostile.length),
       );
     });
 
@@ -101,27 +162,41 @@ describe('entrées hostiles : durée bornée', () => {
 
   describe('recipeInstructions en tableau', () => {
     it('254 étapes de « <br » jamais fermé', () => {
-      expectAnalysisFast({
-        recipeInstructions: Array.from({ length: 254 }, () =>
-          '<br '.repeat(2050),
-        ),
-      });
+      expectAnalysisBounded(
+        {
+          recipeInstructions: Array.from({ length: 254 }, () =>
+            '<br '.repeat(2050),
+          ),
+        },
+        {
+          recipeInstructions: Array.from({ length: 254 }, () =>
+            normalText(8200, ' '),
+          ),
+        },
+      );
     });
 
     it('250 étapes de 8 Ko avec 33 balises et des entités (coût linéaire de sanitize-html)', () => {
       const step = '<b>'.repeat(33) + 'a&amp;'.repeat(1300);
       // Pire cas réel : tout passe par sanitize-html (environ 2,5 Mo/s), au plus
-      // 300 nœuds de 4 Ko. Seuil plus large : c'est le cas le plus lourd.
-      expectAnalysisFast(
+      // 300 nœuds de 4 Ko. C'était le test instable sous charge (#156) : un seuil
+      // fixe de 1 s échouait avec 1,1 s mesuré, alors que le rapport à une entrée
+      // normale reste autour de 2 à 6.
+      expectAnalysisBounded(
         { recipeInstructions: Array.from({ length: 250 }, () => step) },
-        1000,
+        {
+          recipeInstructions: Array.from({ length: 250 }, () =>
+            normalText(step.length, ' '),
+          ),
+        },
       );
     });
 
     it('milliers d’éléments piégés avant les vraies étapes : le nœud examiné est borné', () => {
-      expectAnalysisFast({
-        recipeInstructions: Array.from({ length: 100000 }, () => '<b>'),
-      });
+      expectAnalysisBounded(
+        { recipeInstructions: Array.from({ length: 100000 }, () => '<b>') },
+        { recipeInstructions: Array.from({ length: 100000 }, () => 'Cuire') },
+      );
     });
   });
 
@@ -133,17 +208,13 @@ describe('entrées hostiles : durée bornée', () => {
       ['699 000 lignes vides', '', 699000],
       ['400 000 lignes « (( »', '((', 400000],
     ])('buildRecipeDraft : %s', (_label, line, count) => {
-      const recipe = {
+      const recipeWith = (ingredientLine: string) => ({
         '@type': 'Recipe',
         name: 'x',
         recipeInstructions: ['Cuire'],
-        recipeIngredient: Array.from({ length: count }, () => line),
-      };
-      // Mesures de 50 à 170 ms : seuil large pour une CI chargée.
-      expectFast(
-        () => buildRecipeDraft(recipe, 'https://exemple.fr/', []),
-        1000,
-      );
+        recipeIngredient: Array.from({ length: count }, () => ingredientLine),
+      });
+      expectBounded(draftOf, recipeWith(line), recipeWith('2 œufs'));
     });
 
     it('examine au plus 300 lignes, avertit, et garde les lisibles parmi elles', () => {
@@ -180,16 +251,21 @@ describe('entrées hostiles : durée bornée', () => {
     });
 
     it('borne la longueur d’une ligne avant analyse', () => {
-      expectFast(() =>
-        buildRecipeDraft(
-          {
-            '@type': 'Recipe',
-            name: 'x',
-            recipeIngredient: ['1 '.repeat(500000) + 'g', '<b>'.repeat(300000)],
-          },
-          'https://exemple.fr/',
-          [],
-        ),
+      expectBounded(
+        draftOf,
+        {
+          '@type': 'Recipe',
+          name: 'x',
+          recipeIngredient: ['1 '.repeat(500000) + 'g', '<b>'.repeat(300000)],
+        },
+        {
+          '@type': 'Recipe',
+          name: 'x',
+          recipeIngredient: [
+            '200 g de farine '.repeat(62500),
+            'Farine de blé '.repeat(70000),
+          ],
+        },
       );
     });
   });
@@ -199,15 +275,23 @@ describe('entrées hostiles : durée bornée', () => {
       [
         'instructions : 1 Mo de <i>',
         { recipeInstructions: '<i>'.repeat(666000) },
+        { recipeInstructions: normalText(666000 * 3, ' ') },
       ],
       [
         'ingrédients : 349 000 lignes « <b> »',
         { recipeIngredient: Array.from({ length: 349000 }, () => '<b>') },
+        { recipeIngredient: Array.from({ length: 349000 }, () => 'sel') },
       ],
-      ['description : 2 Mo de <b>', { description: '<b>'.repeat(600000) }],
-    ])('%s', (_label, fields) => {
-      // Mesures de 40 à 120 ms : seuil large pour une CI chargée.
-      expectAnalysisFast({ recipeIngredient: ['2 œufs'], ...fields }, 1000);
+      [
+        'description : 2 Mo de <b>',
+        { description: '<b>'.repeat(600000) },
+        { description: normalText(600000 * 3, ' ') },
+      ],
+    ])('%s', (_label, fields, referenceFields) => {
+      expectAnalysisBounded(
+        { recipeIngredient: ['2 œufs'], ...fields },
+        { recipeIngredient: ['2 œufs'], ...referenceFields },
+      );
     });
 
     it('rend un brouillon exploitable malgré le bruit', () => {
