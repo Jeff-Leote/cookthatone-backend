@@ -34,7 +34,8 @@ Backend : NestJS 11, Prisma 7, PostgreSQL (Docker en local sur le port 5433, Sup
 
 ## Règles
 
-- **Jamais de commit, de push, de merge, de PR ni de ticket sans l'ordre explicite de Jeff.** « Faire un travail » ne veut pas dire commiter.
+- **Jamais de commit, de push, de merge ni de PR sans l'ordre explicite de Jeff.** « Faire un travail » ne veut pas dire commiter. Un ordre du type « surveille la CI et merge quand elle est verte » vaut pour le ticket en cours, une fois les revues passées sans bloquant.
+- **Tickets : je peux en créer moi-même** (assignés à Jeff, avec une étiquette de priorité, corps neutre puisque les dépôts sont publics) dès que je repère un problème : défaut, dette technique, test instable, suite d'une revue, point d'accessibilité. **Exception : une décision importante** (choix de produit, contrat d'API, sécurité à arbitrer, architecture, données de production, périmètre, tout ce qui change un comportement visible) se pose d'abord à Jeff, sous forme d'un ticket « à cadrer » avec des options. Règle posée par Jeff le 2026-12-28.
 - Commits en français (Conventional Commits), **aucune mention de Claude ni d'une IA** dans le code, les commits, les PR et les tickets. Une branche par ticket, dans le vrai dossier du projet (jamais de worktree ni de copie).
 - Rien d'inventé : une information inconnue (fournisseur, prix, choix technique) devient une question à Jeff, écrite dans le ticket.
 - Ne jamais lire les valeurs d'un fichier `.env*` (seulement `.env.example`) ni écrire un secret dans le dépôt, un journal ou une réponse.
