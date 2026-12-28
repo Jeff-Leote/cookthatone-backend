@@ -1,3 +1,4 @@
+import { sanitizeText } from '../../common/decorators/sanitize.decorator';
 import { cleanText } from './text';
 
 describe('cleanText', () => {
@@ -49,7 +50,7 @@ describe('cleanText', () => {
   });
 
   it('retire les caractères de contrôle, invisibles et de direction', () => {
-    expect(cleanText('a\u0000b​c‮d﻿e', 200)).toBe('a b c d e');
+    expect(cleanText('a\u0000b\u200Bc\u202Ed\uFEFFe', 200)).toBe('a b c d e');
   });
 
   it('borne la longueur sans couper une paire de substituts', () => {
@@ -130,6 +131,134 @@ describe('cleanText', () => {
 
     it('retire le balisage borné d’un texte brut sans fermeture interminable', () => {
       expect(cleanText('<br '.repeat(5000), 50)).not.toMatch(/[<>]/);
+    });
+  });
+
+  describe('forme NFC et compatibilité avec @Sanitize() (#140)', () => {
+    it('donne le même texte pour les deux écritures d’un accent', () => {
+      expect(cleanText('Cre\u0300me bru\u0302le\u0301e', 200)).toBe(
+        'Cr\u00e8me br\u00fbl\u00e9e',
+      );
+      expect(cleanText('Cr\u00e8me', 200)).toBe('Cr\u00e8me');
+    });
+
+    it('n’applique pas NFKC : ligature et exposant restent', () => {
+      expect(cleanText('\uFB01nale m\u00B2', 200)).toBe('\uFB01nale m\u00B2');
+    });
+
+    it('compose un accent séparé de sa lettre par du balisage retiré', () => {
+      expect(cleanText('e<b></b>\u0301', 200)).toBe('\u00e9');
+    });
+
+    it('mesure la borne après NFC : des paires lettre + accent comptent pour un caractère', () => {
+      expect(cleanText('e\u0301'.repeat(10), 5)).toBe('\u00e9'.repeat(5));
+    });
+
+    it('remplace toujours un caractère de contrôle par une espace', () => {
+      expect(cleanText('a\u0000b\u0085c', 200)).toBe('a b c');
+    });
+
+    // Même propriété que celle vérifiée sur 30 000 entrées à l'audit du #130 :
+    // un texte déjà rendu par cleanText traverse @Sanitize() sans changer, donc
+    // le brouillon de l'aperçu est enregistré tel quel à la confirmation.
+    describe('sanitizeText(cleanText(x)) === cleanText(x)', () => {
+      const MORCEAUX = [
+        '<',
+        '>',
+        '&',
+        '&amp;',
+        '&lt;',
+        '&gt;',
+        '&#60;',
+        '&quot;',
+        '&nbsp;',
+        '<b>',
+        '</b>',
+        '<br>',
+        '</p>',
+        '<script>',
+        '</script>',
+        '<img src=x>',
+        'script',
+        'img',
+        'x',
+        '5',
+        ' ',
+        '\n',
+        '\r\n',
+        '\t',
+        '"',
+        "'",
+        '/',
+        '=',
+        'e',
+        'e\u0301',
+        '\u00e9',
+        '\u0301',
+        '<\u0338',
+        '\u0338',
+        '\u212A',
+        '\u0000',
+        '\u0085',
+        '\u202E',
+        '\u200B',
+        '\u200D',
+        '\uFEFF',
+        '\u00A0',
+        '\u2000',
+        '\u2028',
+        '😀',
+        '👨\u200D👩',
+        '\u1112\u1161\u11ab',
+        '\u0344',
+        '\u00AD',
+        '\u034F',
+        '\u061C',
+        '\u2063',
+        '\u2800',
+        '\u3164',
+        '\uFFFA',
+        '\uFE0E',
+        '\uFE0F',
+        '\u00A9\u200D\u00A9',
+        '\uD800',
+        '\uDC00',
+        String.fromCodePoint(0xe0001),
+        String.fromCodePoint(0xe0100),
+        String.fromCodePoint(0xe0067),
+        String.fromCodePoint(0xe007f),
+        String.fromCodePoint(0x1f3f4),
+        '\u2764\u200D\u{1F525}',
+      ];
+      const NOMBRE = 5000;
+
+      function fabrique(graine: number): () => number {
+        let etat = graine;
+        return () => {
+          etat = (etat * 1103515245 + 12345) & 0x7fffffff;
+          return etat / 0x7fffffff;
+        };
+      }
+
+      it.each([[false], [true]])(
+        'tient sur 5000 entrées hostiles (multiligne : %s)',
+        (multiline) => {
+          const alea = fabrique(multiline ? 20261227 : 20261228);
+          const echecs: string[] = [];
+          for (let i = 0; i < NOMBRE; i++) {
+            const n = 1 + Math.floor(alea() * 14);
+            let entree = '';
+            for (let j = 0; j < n; j++) {
+              entree += MORCEAUX[Math.floor(alea() * MORCEAUX.length)];
+            }
+            const nettoye = cleanText(entree, 60, { multiline });
+            if (sanitizeText(nettoye) !== nettoye) {
+              echecs.push(JSON.stringify([entree, nettoye]));
+            }
+          }
+          expect(echecs.slice(0, 5)).toEqual([]);
+        },
+      );
     });
   });
 });

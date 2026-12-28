@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { Unit } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
+import { sanitizeText } from '../../common/decorators/sanitize.decorator';
 import { CreateRecipeDto } from '../../recipes/dtos/create-recipe.dto';
 import type { CatalogIngredient } from './catalog-matcher';
 import { findJsonLdRecipe } from './json-ld';
@@ -316,6 +317,38 @@ describe('buildRecipeDraft', () => {
       expect(json).not.toMatch(/<|alert|onerror/i);
       expect(built?.draft.title).toBe('Tarte');
       expect(built?.draft.description).toBe('Bonne tarte');
+    });
+
+    it('rend un brouillon en forme NFC, sans caractère de contrôle, identique après @Sanitize() (#140)', () => {
+      const built = buildRecipeDraft(
+        {
+          '@type': 'Recipe',
+          name: 'cre\u0300me bru\u0302le\u0301e\u0000',
+          description: 'Un dessert\u200B de re\u0301ve',
+          recipeIngredient: ['2 e\u0301chalotes', 'cre\u0300me fra\u0000iche'],
+          recipeInstructions: ['Cuire a\u0300 feu doux\u0085'],
+        },
+        'https://a.fr',
+        [],
+      );
+      const draft = built?.draft;
+      expect(draft?.title).toBe('Crème brûlée');
+      expect(draft?.description).toBe('Un dessert de réve');
+      expect(draft?.ingredients.map((i) => i.name)).toEqual([
+        'Échalotes',
+        'Crème fra iche',
+      ]);
+      expect(draft?.steps[0].instruction).toBe('Cuire à feu doux');
+      const texts = [
+        draft?.title,
+        draft?.description,
+        ...(draft?.ingredients.map((i) => i.name) ?? []),
+        draft?.steps[0].instruction,
+      ];
+      for (const text of texts) {
+        expect(text).toBe(text?.normalize('NFC'));
+        expect(sanitizeText(text ?? '')).toBe(text);
+      }
     });
 
     it('borne le titre, la description et l’étape', () => {

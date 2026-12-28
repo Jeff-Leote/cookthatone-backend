@@ -62,4 +62,25 @@ describe('Capitalize', () => {
       });
     }
   });
+
+  it('@Sanitize() puis @Capitalize() donnent toujours un texte en forme NFC', () => {
+    for (const value of [
+      'cre\u0300me',
+      '<b>e\u0301clair</b>',
+      'e<i></i>\u0301cole',
+      '<\u212A>x ail',
+      'a\u0000b',
+    ]) {
+      const r = plainToInstance(Dto, { value }).value;
+      expect(r).toBe(r.normalize('NFC'));
+    }
+    expect(plainToInstance(Dto, { value: 'cre\u0300me' }).value).toBe('Crème');
+    expect(plainToInstance(Dto, { value: 'a\u0000b' }).value).toBe('Ab');
+  });
+
+  it('les deux écritures d’un même accent donnent la même valeur', () => {
+    const composee = plainToInstance(Dto, { value: 'éclair' }).value;
+    const decomposee = plainToInstance(Dto, { value: 'e\u0301clair' }).value;
+    expect(decomposee).toBe(composee);
+  });
 });

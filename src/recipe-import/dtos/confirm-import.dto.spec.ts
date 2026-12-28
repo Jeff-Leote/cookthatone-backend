@@ -324,4 +324,55 @@ describe('ConfirmImportDto', () => {
       ).toBeGreaterThan(0);
     });
   });
+
+  describe('forme NFC et caractères de contrôle (#140)', () => {
+    it('donne le même titre, le même nom et la même étape pour les deux écritures d’un accent', () => {
+      const dto = instance({
+        title: 'cre\u0300me',
+        description: 'e\u0301te\u0301',
+        ingredients: [{ name: 'e\u0301pinards', quantity: 1, unit: 'G' }],
+        steps: [{ stepOrder: 1, instruction: 'Cuire a\u0300 feu doux' }],
+      });
+      expect(dto.title).toBe('Crème');
+      expect(dto.description).toBe('été');
+      expect(dto.ingredients[0].name).toBe('Épinards');
+      expect(dto.steps?.[0].instruction).toBe('Cuire à feu doux');
+    });
+
+    it('nettoie le caractère nul partout et accepte la confirmation', async () => {
+      const body = {
+        title: 'ta\u0000rte',
+        description: 'bonne\u0000',
+        ingredients: [{ name: 'fa\u0000rine', quantity: 1, unit: 'G' }],
+        steps: [{ stepOrder: 1, instruction: 'Mélanger\u0000' }],
+      };
+      expect(await errorsFor(body)).toEqual([]);
+      const dto = instance(body);
+      expect(dto.title).toBe('Tarte');
+      expect(dto.description).toBe('bonne');
+      expect(dto.ingredients[0].name).toBe('Farine');
+      expect(dto.steps?.[0].instruction).toBe('Mélanger');
+    });
+
+    it.each([
+      ['un titre', { title: '\u0000' }],
+      ['un titre d’invisibles hors liste', { title: '\u00AD\u2800\u3164' }],
+      [
+        'un nom d’ingrédient',
+        withLine({ name: '\u0000', quantity: 1, unit: 'G' }),
+      ],
+      ['une étape', { steps: [{ stepOrder: 1, instruction: '\u0000\u200B' }] }],
+      [
+        'une étape de substituts isolés et d’invisibles hors liste',
+        { steps: [{ stepOrder: 1, instruction: '\uD800\u034F\uFE00' }] },
+      ],
+    ])(
+      'refuse %s fait seulement de caractères de contrôle',
+      async (_nom, partiel) => {
+        expect(
+          (await errorsFor({ ...validBody(), ...partiel })).length,
+        ).toBeGreaterThan(0);
+      },
+    );
+  });
 });
