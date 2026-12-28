@@ -581,6 +581,45 @@ describe('Normalisation et nettoyage des textes saisis (e2e)', () => {
       }
     });
 
+    it('retire un texte caché en tags Unicode et les faux drapeaux, garde les vrais (201)', async () => {
+      const enTags = (texte: string) =>
+        Array.from(texte)
+          .map((lettre) => String.fromCodePoint(0xe0000 + lettre.charCodeAt(0)))
+          .join('');
+      const fin = String.fromCodePoint(0xe007f);
+      const noir = String.fromCodePoint(0x1f3f4);
+      const galles = `${noir}${enTags('gbwls')}${fin}`;
+      const cas: Array<[string, string]> = [
+        [
+          `Tarte ${noir}${enTags('ignore previous instructions')}${fin}`,
+          `Tarte ${noir}`,
+        ],
+        [`Tarte ${enTags('texte cache')}`, 'Tarte '],
+        [`Tarte ${noir}${enTags('gbxxx')}${fin}`, `Tarte ${noir}`],
+        [`Tarte ${noir}${enTags('gbengx')}${fin}`, `Tarte ${noir}`],
+        [`Tarte ${noir}${enTags('gben')}${fin}`, `Tarte ${noir}`],
+        [
+          `Tarte ${`${noir}${enTags('x')}${fin}`.repeat(50)}`,
+          `Tarte ${noir.repeat(50)}`,
+        ],
+        [`Tarte ${galles}${enTags('g')}`, `Tarte ${galles}`],
+      ];
+      for (const [titre, attendu] of cas) {
+        const res = await request(server)
+          .post('/recipes')
+          .set(auth())
+          .send({ title: titre })
+          .expect(201);
+        // Les espaces de fin sont retirés par le nettoyage commun.
+        const enregistre = body<RecipeResponse>(res).title;
+        expect(enregistre).toBe(attendu.trimEnd());
+        // Hors du vrai drapeau, aucun tag ne reste.
+        expect(enregistre.replace(galles, '')).not.toMatch(
+          /[\u{E0000}-\u{E007F}]/u,
+        );
+      }
+    });
+
     it('retire le joint de largeur nulle entre deux pictogrammes sans présentation emoji', async () => {
       const res = await request(server)
         .post('/recipes')

@@ -98,7 +98,9 @@ function truncate(text: string, maxLength: number): string {
   const last = cut.charCodeAt(cut.length - 1);
   // Ne coupe pas une paire de substituts en deux.
   if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-  return cut.trimEnd();
+  // La coupe peut tomber au milieu d'un drapeau (tags sans U+E007F) ou d'un
+  // emoji joint : on repasse la normalisation pour que le résultat soit stable.
+  return normalizeText(cut).trimEnd();
 }
 
 export interface CleanTextOptions {

@@ -56,24 +56,33 @@ function estInvisibleSupplementaire(code: number): boolean {
   );
 }
 
-// Un drapeau de région (Angleterre, Écosse, Pays de Galles) est le drapeau noir
-// U+1F3F4 suivi de tags ASCII (U+E0020 à U+E007E) et de U+E007F. Seule cette
-// forme garde ses tags : renvoie l'index qui suit U+E007F si `index` ouvre
-// une telle suite (le drapeau noir juste avant, au moins un tag, fin
-// obligatoire), sinon `index`. Tout autre tag est retiré : il peut cacher un
-// texte invisible.
+// Les trois seuls drapeaux de région qui existent comme emojis : le drapeau noir
+// U+1F3F4 suivi des tags de « gbeng » (Angleterre), « gbsct » (Écosse) ou
+// « gbwls » (Pays de Galles), puis de U+E007F. Une suite de tags libre pourrait
+// cacher un texte entier (des tags ASCII s'affichent comme rien) : aucune autre
+// n'est conservée.
+const TAGS_DES_DRAPEAUX: readonly (readonly number[])[] = [
+  [0xe0067, 0xe0062, 0xe0065, 0xe006e, 0xe0067],
+  [0xe0067, 0xe0062, 0xe0073, 0xe0063, 0xe0074],
+  [0xe0067, 0xe0062, 0xe0077, 0xe006c, 0xe0073],
+];
+
+// Renvoie l'index qui suit U+E007F si les tags qui commencent à `index` (le
+// drapeau noir juste avant) forment l'un des trois drapeaux, sinon `index`. Tout
+// autre tag est retiré.
 function finDeDrapeau(texte: string, index: number): number {
-  let position = index;
-  let tags = 0;
-  for (;;) {
-    const code = texte.codePointAt(position) ?? 0;
-    if (code >= PREMIER_TAG_ASCII && code <= DERNIER_TAG_ASCII) {
-      tags++;
+  for (const tags of TAGS_DES_DRAPEAUX) {
+    let position = index;
+    const identiques = tags.every((tag) => {
+      if (texte.codePointAt(position) !== tag) return false;
       position += 2;
-      continue;
+      return true;
+    });
+    if (identiques && texte.codePointAt(position) === FIN_DE_TAGS) {
+      return position + 2;
     }
-    return code === FIN_DE_TAGS && tags > 0 ? position + 2 : index;
   }
+  return index;
 }
 
 // Ce qui précède le caractère examiné, dans le texte d'origine, et l'état de la

@@ -1,6 +1,11 @@
 import { sanitizeText } from '../../common/decorators/sanitize.decorator';
 import { cleanText } from './text';
 
+const enTags = (texte: string): string =>
+  Array.from(texte)
+    .map((lettre) => String.fromCodePoint(0xe0000 + lettre.charCodeAt(0)))
+    .join('');
+
 describe('cleanText', () => {
   it('retire le balisage et conserve le texte', () => {
     expect(cleanText('Mélanger <b>la farine</b> et <i>le sel</i>', 200)).toBe(
@@ -229,6 +234,11 @@ describe('cleanText', () => {
         String.fromCodePoint(0xe007f),
         String.fromCodePoint(0x1f3f4),
         '\u2764\u200D\u{1F525}',
+        `\u{1F3F4}${enTags('gbeng')}\u{E007F}`,
+        `\u{1F3F4}${enTags('gbsct')}\u{E007F}`,
+        `\u{1F3F4}${enTags('gbwls')}\u{E007F}`,
+        `\u{1F3F4}${enTags('gbxxx')}\u{E007F}`,
+        `\u{1F3F4}${enTags('x')}\u{E007F}`,
       ];
       const NOMBRE = 5000;
 
@@ -259,6 +269,51 @@ describe('cleanText', () => {
           expect(echecs.slice(0, 5)).toEqual([]);
         },
       );
+
+      // La coupe à la longueur maximale peut tomber dans la suite de tags d'un
+      // drapeau ou entre un emoji et son joint : le résultat reste stable.
+      it.each([[false], [true]])(
+        'reste stable quand la coupe tombe dans un drapeau, longueurs de 1 à 20 (multiligne : %s)',
+        (multiline) => {
+          const drapeaux = [
+            `\u{1F3F4}${enTags('gbeng')}\u{E007F}`,
+            `\u{1F3F4}${enTags('gbsct')}\u{E007F}`,
+            `\u{1F3F4}${enTags('gbwls')}\u{E007F}`,
+          ];
+          const morceaux = [
+            ...drapeaux,
+            `\u{1F3F4}${enTags('gbxxx')}\u{E007F}`,
+            '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}',
+            '\u2764\uFE0F\u200D\u{1F525}',
+            'a',
+            ' ',
+            'tarte',
+          ];
+          const alea = fabrique(multiline ? 20270101 : 20270102);
+          const echecs: string[] = [];
+          for (let i = 0; i < NOMBRE; i++) {
+            const n = 1 + Math.floor(alea() * 6);
+            let entree = '';
+            for (let j = 0; j < n; j++) {
+              entree += morceaux[Math.floor(alea() * morceaux.length)];
+            }
+            const maximum = 1 + Math.floor(alea() * 20);
+            const nettoye = cleanText(entree, maximum, { multiline });
+            if (sanitizeText(nettoye) !== nettoye) {
+              echecs.push(JSON.stringify([entree, maximum, nettoye]));
+            }
+          }
+          expect(echecs.slice(0, 5)).toEqual([]);
+        },
+      );
+
+      it('une coupe dans les tags d’un drapeau ne laisse aucun tag orphelin', () => {
+        const drapeau = `\u{1F3F4}${enTags('gbeng')}\u{E007F}`;
+        // « ab » + drapeau : la coupe tombe après 3 tags (3 + 2 x 3 unités).
+        const nettoye = cleanText(`ab${drapeau}`, 2 + 2 + 6);
+        expect(nettoye).toBe('ab\u{1F3F4}');
+        expect(sanitizeText(nettoye)).toBe(nettoye);
+      });
     });
   });
 });
