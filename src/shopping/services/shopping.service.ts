@@ -14,7 +14,10 @@ import {
   rethrowStockWriteFailure,
 } from '../../common/concurrency';
 import { UserWriteQueue } from '../../common/user-write-queue';
-import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
+import {
+  ACCESS_DENIED_MESSAGE,
+  CONCURRENT_OPERATION_MESSAGE,
+} from '../../common/messages';
 import { splitIntoWeeks, type Week } from '../week-split';
 import {
   convertQuantity,
@@ -31,6 +34,9 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 // prisma/migrations/*_shopping_list_date_range) : filet de sécurité si deux
 // requêtes concurrentes passent toutes les deux le pre-check applicatif.
 const NO_OVERLAP_CONSTRAINT = 'shopping_lists_no_overlap';
+
+const ALREADY_VALIDATED_REGENERATE_MESSAGE =
+  'Cette liste de courses est déjà validée, dévalidez-la avant de la régénérer';
 
 function formatDateFr(date: Date): string {
   return new Intl.DateTimeFormat('fr-FR', {
@@ -126,9 +132,7 @@ export class ShoppingService {
           })
         : null;
     if (legacy?.validated) {
-      throw new ConflictException(
-        'Cette liste de courses est déjà validée, dévalidez-la avant de la régénérer',
-      );
+      throw new ConflictException(ALREADY_VALIDATED_REGENERATE_MESSAGE);
     }
 
     // Réutilise la liste d'une semaine si sa plage est exactement identique
@@ -140,9 +144,7 @@ export class ShoppingService {
         where: { userId, periodStart: week.start, periodEnd: week.end },
       });
       if (existing?.validated) {
-        throw new ConflictException(
-          'Cette liste de courses est déjà validée, dévalidez-la avant de la régénérer',
-        );
+        throw new ConflictException(ALREADY_VALIDATED_REGENERATE_MESSAGE);
       }
 
       const ignored = [existing?.id, legacy?.id].filter((id): id is string =>
@@ -298,6 +300,20 @@ export class ShoppingService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        // Délai d'attente des verrous borné dès le départ : une validation qui
+        // tient la liste ne fait pas expirer la transaction sans réponse lisible.
+        await limitLockWait(tx);
+
+        // Même ordre de verrous que validate() et unvalidate() : la ligne de
+        // chaque liste existante d'abord, puis seulement ses articles. Ce
+        // n'est pas un verrou de stock : generate() ne fait que le lire.
+        await this.claimListsForRegeneration(tx, userId, [
+          ...(legacy ? [legacy.id] : []),
+          ...plans.flatMap((plan) =>
+            plan.existingId ? [plan.existingId] : [],
+          ),
+        ]);
+
         if (legacy) {
           await tx.shoppingItem.deleteMany({ where: { listId: legacy.id } });
           await tx.shoppingList.delete({ where: { id: legacy.id } });
@@ -348,7 +364,37 @@ export class ShoppingService {
           'Cette période chevauche une liste de courses existante',
         );
       }
-      throw error;
+      // Conflit ou interblocage détecté par la base, liste supprimée entre la
+      // lecture et la transaction, verrou non obtenu à temps : réponse lisible.
+      return rethrowStockWriteFailure(error);
+    }
+  }
+
+  // Réclame les listes à remplacer, dans l'ordre croissant de leur identifiant
+  // (deux régénérations qui en partagent plusieurs ne s'interbloquent pas).
+  // L'écriture de `validated` à sa valeur actuelle ne change rien mais prend le
+  // verrou de la ligne, comme le claim de validate() ; la condition `validated:
+  // false` refuse une liste validée entre la lecture et ici.
+  private async claimListsForRegeneration(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    listIds: string[],
+  ) {
+    for (const id of [...listIds].sort(compareIds)) {
+      const claimed = await tx.shoppingList.updateMany({
+        where: { id, userId, validated: false },
+        data: { validated: false },
+      });
+      if (claimed.count > 0) {
+        continue;
+      }
+      const current = await tx.shoppingList.findUnique({ where: { id } });
+      if (current?.validated) {
+        throw new ConflictException(ALREADY_VALIDATED_REGENERATE_MESSAGE);
+      }
+      // Liste supprimée entre la lecture et ici : rien n'est écrit, la
+      // demande rejouée créera la liste.
+      throw new ConflictException(CONCURRENT_OPERATION_MESSAGE);
     }
   }
 
