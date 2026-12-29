@@ -44,7 +44,7 @@ Backend : NestJS 11, Prisma 7, PostgreSQL (Docker en local sur le port 5433, Sup
 ## Garde-fous du projet
 
 - **Tout ce qui est fusionné sur `main` se déploie** : le workflow `CD — Deploy` construit l'image, la pousse et déclenche Render, et le conteneur lance `prisma migrate deploy` au démarrage. Une migration est donc **additive d'abord**, compatible avec le code déjà déployé ; un rattrapage de données (`UPDATE`/`DELETE`) passe par un plan validé par Jeff, avec simulation et sauvegarde. Jamais `migrate reset` ni `db push` sur une base partagée.
-- Avant de fusionner : lint, `tsc`, tests unitaires et e2e, build verts. Après un déploiement : vérifier `GET /health` sur l'API.
+- Avant de fusionner : lint, `tsc`, tests unitaires et e2e, build verts. Après un déploiement : vérifier `GET https://cookthatone-backend.onrender.com/health` (réponse 200 `{"status":"ok"}` ; le premier appel peut prendre de 30 à 60 s si le serveur dormait).
 - Offres gratuites : le serveur Render se met en veille (réveil de 30 à 60 s) ; aucune sonde permanente sans accord de Jeff ; quotas dans `QUOTAS_PLAN_GRATUIT.md` (dossier `Mcode/.claude/m2code/process/`).
 - Les hooks d'Impeccable restent **désactivés** ; son détecteur se lance à la main à la fin. Ne pas lancer `impeccable update` sans demande de Jeff (il réinstalle les hooks).
 - **Audit `security-audit` complet** : depuis la conversation principale, avec un périmètre et un budget fixés par Jeff, avant la mise en production du frontend ; aucun point critique ou élevé confirmé ne reste ouvert.

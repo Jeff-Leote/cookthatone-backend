@@ -48,6 +48,10 @@ npx prisma studio    # localhost:5555
 > **Windows** : les deux commandes ci-dessus ouvrent une vraie connexion a Postgres — voir la note
 > Windows dans la section Installation pour le contournement (conteneur Linux / WSL2).
 
+## API en production
+
+L'API est déployée sur Render : <https://cookthatone-backend.onrender.com>. Vérification après un déploiement : `GET /health` répond 200 `{"status":"ok"}`. Avec l'offre gratuite, le serveur se met en veille : le premier appel peut prendre de 30 à 60 s.
+
 ## Tests
 
 ```bash
