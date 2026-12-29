@@ -10,6 +10,7 @@ import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { RedisService } from '../src/redis/services/redis.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 import { URL_FETCH_TRANSPORT } from '../src/url-fetcher/url-fetcher.constants';
 import type {
   TransportRequest,
@@ -166,8 +167,7 @@ describe("Recettes : aperçu d'import par URL (e2e)", () => {
   };
 
   // Limiteurs de débit : une IP source distincte par requête (voir `trust proxy`).
-  let requestCount = 0;
-  const nextIp = () => `10.2.${requestCount >> 8}.${requestCount++ & 255}`;
+  const nextIp = ipSource('recipe-import');
   const authHeaders = (who: keyof typeof users) => ({
     Authorization: `Bearer ${tokens[who]}`,
     'X-Forwarded-For': nextIp(),

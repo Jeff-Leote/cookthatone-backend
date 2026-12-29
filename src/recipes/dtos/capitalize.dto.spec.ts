@@ -98,4 +98,74 @@ describe('Majuscule initiale des titres et des noms (B#82)', () => {
       });
     });
   });
+
+  describe('forme NFC et caractères de contrôle (#140)', () => {
+    it('donne le même titre pour les deux écritures d’un accent', () => {
+      const composee = plainToInstance(CreateRecipeDto, {
+        title: 'crème brûlée',
+      });
+      const decomposee = plainToInstance(CreateRecipeDto, {
+        title: 'cre\u0300me bru\u0302le\u0301e',
+      });
+      expect(decomposee.title).toBe('Crème brûlée');
+      expect(decomposee.title).toBe(composee.title);
+    });
+
+    it('donne le même nom d’ingrédient pour les deux écritures d’un accent', () => {
+      const composee = plainToInstance(CreateIngredientDto, {
+        name: 'épinards',
+      });
+      const decomposee = plainToInstance(CreateIngredientDto, {
+        name: 'e\u0301pinards',
+      });
+      expect(decomposee.name).toBe('Épinards');
+      expect(decomposee.name).toBe(composee.name);
+    });
+
+    it('nettoie le caractère nul dans un titre, une description et un nom', () => {
+      expect(
+        plainToInstance(CreateRecipeDto, { title: 'ta\u0000rte' }).title,
+      ).toBe('Tarte');
+      expect(
+        plainToInstance(CreateRecipeDto, {
+          title: 'tarte',
+          description: 'une\u0000 tarte\u200B',
+        }).description,
+      ).toBe('une tarte');
+      expect(
+        plainToInstance(UpdateRecipeDto, { title: '\u0000ta\u0085rte' }).title,
+      ).toBe('Tarte');
+      expect(
+        plainToInstance(CreateIngredientDto, { name: 'a\u0000b' }).name,
+      ).toBe('Ab');
+    });
+
+    it('refuse un titre, un nom ou une description faits d’invisibles hors liste', async () => {
+      const invisibles = [0x00ad, 0x034f, 0x2800, 0x3164, 0xe0041, 0xfe00]
+        .map((code) => String.fromCodePoint(code))
+        .join('');
+      const titre = await validate(
+        plainToInstance(CreateRecipeDto, { title: invisibles }),
+      );
+      expect(titre[0].constraints).toEqual({
+        isNotEmpty: 'Le titre est requis',
+      });
+      const nom = await validate(
+        plainToInstance(CreateIngredientDto, {
+          name: `${invisibles}\uD800`,
+          defaultUnit: 'G',
+        }),
+      );
+      expect(nom[0].constraints).toEqual({ isNotEmpty: 'Le nom est requis' });
+    });
+
+    it('refuse un titre fait seulement de caractères de contrôle', async () => {
+      const errors = await validate(
+        plainToInstance(CreateRecipeDto, { title: '\u0000\u200B' }),
+      );
+      expect(errors[0].constraints).toEqual({
+        isNotEmpty: 'Le titre est requis',
+      });
+    });
+  });
 });

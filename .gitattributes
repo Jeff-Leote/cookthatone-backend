@@ -1,8 +1,12 @@
-# Normalisation des fins de ligne : LF dans le dépôt, conversion automatique au checkout
+# Normalisation des fins de ligne : LF dans le dépôt et dans la copie de travail
+# (Prettier attend du LF ; sans cela, core.autocrlf=true sous Windows réécrit en CRLF)
 * text=auto
 
+# Code et configuration
 *.ts    text eol=lf
 *.tsx   text eol=lf
+*.mts   text eol=lf
+*.cts   text eol=lf
 *.js    text eol=lf
 *.mjs   text eol=lf
 *.cjs   text eol=lf
@@ -13,17 +17,34 @@
 *.css   text eol=lf
 *.html  text eol=lf
 *.sql   text eol=lf
+*.prisma text eol=lf
+*.toml  text eol=lf
+*.properties text eol=lf
 *.sh    text eol=lf
 *.env*  text eol=lf
-.gitignore text eol=lf
 Dockerfile text eol=lf
 
+# Script PowerShell : LF suffit, car il ne contient que de l'ASCII (pas de BOM nécessaire
+# pour Windows PowerShell 5, qui ne relit en ANSI que les octets non ASCII)
+*.ps1   text eol=lf
+
+# Fichiers de configuration sans extension (le hook .husky/pre-push casse en CRLF)
+.gitattributes text eol=lf
+.gitignore text eol=lf
+.prettierrc text eol=lf
+.prettierignore text eol=lf
+.dockerignore text eol=lf
+.editorconfig text eol=lf
+.husky/* text eol=lf
+
+# Binaires : jamais normalisés
 *.png   binary
 *.jpg   binary
 *.jpeg  binary
 *.gif   binary
 *.ico   binary
 *.pdf   binary
+*.webp  binary
 *.woff  binary
 *.woff2 binary
 *.ttf   binary

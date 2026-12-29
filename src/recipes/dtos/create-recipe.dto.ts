@@ -1,6 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
   IsArray,
   IsInt,
   IsNotEmpty,
@@ -19,7 +20,12 @@ import {
 } from '../../common/decorators/is-http-url.decorator';
 import { Capitalize } from '../../common/decorators/capitalize.decorator';
 import { Sanitize } from '../../common/decorators/sanitize.decorator';
-import { MAX_DESCRIPTION_LENGTH, MAX_TITLE_LENGTH } from '../../common/limits';
+import {
+  MAX_DESCRIPTION_LENGTH,
+  MAX_INGREDIENTS,
+  MAX_STEPS,
+  MAX_TITLE_LENGTH,
+} from '../../common/limits';
 import { RecipeIngredientDto } from './recipe-ingredient.dto';
 import { RecipeStepDto } from './recipe-step.dto';
 
@@ -68,12 +74,18 @@ export class CreateRecipeDto {
 
   @IsOptional()
   @IsArray({ message: 'Les ingrédients doivent être une liste' })
+  @ArrayMaxSize(MAX_INGREDIENTS, {
+    message: `La recette ne peut pas avoir plus de ${MAX_INGREDIENTS} ingrédients`,
+  })
   @ValidateNested({ each: true })
   @Type(() => RecipeIngredientDto)
   ingredients?: RecipeIngredientDto[];
 
   @IsOptional()
   @IsArray({ message: 'Les étapes doivent être une liste' })
+  @ArrayMaxSize(MAX_STEPS, {
+    message: `La recette ne peut pas avoir plus de ${MAX_STEPS} étapes`,
+  })
   @ValidateNested({ each: true })
   @Type(() => RecipeStepDto)
   steps?: RecipeStepDto[];

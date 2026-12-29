@@ -1,12 +1,15 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, Unit } from '@prisma/client';
+import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import { IngredientsService } from '../../ingredients/services/ingredients.service';
+import { UserWriteQueue } from '../../common/user-write-queue';
 import type { PrismaService } from '../../prisma/services/prisma.service';
 import { RecipesService } from '../../recipes/services/recipes.service';
 import type { RedisService } from '../../redis/services/redis.service';
@@ -74,13 +77,14 @@ class FakeDatabase {
           ({
             where,
           }: {
-            where: { userId: string; id?: { in: string[] } };
+            where: { userId?: string; id?: { in: string[] } };
           }): Promise<IngredientRow[]> =>
             Promise.resolve(
               state.ingredients
                 .filter(
                   (row) =>
-                    row.userId === where.userId &&
+                    (where.userId === undefined ||
+                      row.userId === where.userId) &&
                     (!where.id || where.id.in.includes(row.id)),
                 )
                 .sort((a, b) => a.name.localeCompare(b.name)),
@@ -238,10 +242,11 @@ function setup() {
   });
   const prisma = db.prisma as unknown as PrismaService;
   const concurrency = new ConfirmConcurrencyService();
+  const ingredients = new IngredientsService(prisma, new UserWriteQueue());
   const service = new RecipeImportConfirmService(
     prisma,
-    new IngredientsService(prisma),
-    new RecipesService(prisma, redis as unknown as RedisService),
+    ingredients,
+    new RecipesService(prisma, redis as unknown as RedisService, ingredients),
     concurrency,
   );
   return { db, redis, service, concurrency };
@@ -480,7 +485,7 @@ describe('RecipeImportConfirmService', () => {
       await expect(attempt).rejects.toThrow(invalidTotal('Sel fin'));
     });
 
-    it('répond comme pour un ingrédient inconnu quand l’identifiant fautif est celui d’un autre utilisateur', async () => {
+    it('répond 403 quand l’identifiant fautif est celui d’un autre utilisateur, avant le contrôle des quantités', async () => {
       const { db, service } = setup();
       db.committed.ingredients = [
         row('ing-autre', 'Secret', Unit.G, OTHER_USER),
@@ -494,9 +499,24 @@ describe('RecipeImportConfirmService', () => {
         ]),
       );
 
+      await expect(attempt).rejects.toThrow(ForbiddenException);
+      await expect(attempt).rejects.toThrow(ACCESS_DENIED_MESSAGE);
+      await expect(attempt).rejects.not.toThrow(/Secret/);
+    });
+
+    it('répond 404 quand l’identifiant fautif est inconnu, avant le contrôle des quantités', async () => {
+      const { service } = setup();
+
+      const attempt = service.confirm(
+        USER,
+        draft([
+          line({ ingredientId: 'ing-inconnu' }, 0.0001),
+          line({ ingredientId: 'ing-inconnu' }, 0.0001),
+        ]),
+      );
+
       await expect(attempt).rejects.toThrow(NotFoundException);
       await expect(attempt).rejects.toThrow('Ingrédient introuvable');
-      await expect(attempt).rejects.not.toThrow(/Secret/);
     });
 
     it('refuse en 400 deux lignes à 600 000 : le total dépasse le plafond de 1 000 000', async () => {
@@ -589,7 +609,7 @@ describe('RecipeImportConfirmService', () => {
       expectNothingOutsideTransaction(db);
     });
 
-    it('refuse en 404 l’ingrédient d’un autre utilisateur et ne crée rien', async () => {
+    it('refuse en 403 l’ingrédient d’un autre utilisateur et ne crée rien', async () => {
       const { db, redis, service } = setup();
       db.committed.ingredients = [
         row('ing-autre', 'Secret', Unit.G, OTHER_USER),
@@ -604,10 +624,49 @@ describe('RecipeImportConfirmService', () => {
         ]),
       );
 
+      await expect(attempt).rejects.toThrow(ForbiddenException);
+      await expect(attempt).rejects.toThrow(ACCESS_DENIED_MESSAGE);
+      await expect(attempt).rejects.not.toThrow(/Secret/);
+      expect(db.committed).toEqual(before);
+      expect(redis.deleteByPrefix).not.toHaveBeenCalled();
+    });
+
+    it('refuse en 404 un identifiant inconnu et ne crée rien', async () => {
+      const { db, redis, service } = setup();
+      db.committed.ingredients = [row('ing-sel', 'Sel')];
+      const before = structuredClone(db.committed);
+
+      const attempt = service.confirm(
+        USER,
+        draft([
+          line({ name: 'Lait' }, 1, Unit.L),
+          line({ ingredientId: 'ing-sel' }),
+          line({ ingredientId: 'ing-inconnu' }),
+        ]),
+      );
+
       await expect(attempt).rejects.toThrow(NotFoundException);
       await expect(attempt).rejects.toThrow('Ingrédient introuvable');
       expect(db.committed).toEqual(before);
       expect(redis.deleteByPrefix).not.toHaveBeenCalled();
+    });
+
+    it('contrôle plusieurs ingrédients désignés par identifiant sans sortir de la transaction', async () => {
+      const { db, service } = setup();
+      db.committed.ingredients = [
+        row('ing-sel', 'Sel'),
+        row('ing-poivre', 'Poivre'),
+      ];
+
+      await service.confirm(
+        USER,
+        draft([
+          line({ ingredientId: 'ing-sel' }),
+          line({ ingredientId: 'ing-poivre' }),
+        ]),
+      );
+
+      expectNothingOutsideTransaction(db);
     });
 
     it('une panne à l’écriture de la recette annule les ingrédients créés et répond 500 avec un message fixe', async () => {

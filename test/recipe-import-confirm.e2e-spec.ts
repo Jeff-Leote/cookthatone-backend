@@ -13,6 +13,7 @@ import { ConfirmConcurrencyService } from '../src/recipe-import/services/confirm
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { RedisService } from '../src/redis/services/redis.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 import { URL_FETCH_TRANSPORT } from '../src/url-fetcher/url-fetcher.constants';
 import type {
   TransportRequest,
@@ -115,8 +116,7 @@ describe("Recettes : confirmation d'un import (e2e)", () => {
   const ids: Record<Who, string> = { main: '', other: '', flow: '' };
 
   // Limiteurs de débit : une IP source distincte par requête (voir `trust proxy`).
-  let requestCount = 0;
-  const nextIp = () => `10.3.${requestCount >> 8}.${requestCount++ & 255}`;
+  const nextIp = ipSource('recipe-import-confirm');
   const authHeaders = (who: Who) => ({
     Authorization: `Bearer ${tokens[who]}`,
     'X-Forwarded-For': nextIp(),
@@ -403,7 +403,7 @@ describe("Recettes : confirmation d'un import (e2e)", () => {
       ).toBe(0);
     });
 
-    it('l’ingrédient d’un autre utilisateur est refusé (404) sans rien créer', async () => {
+    it('l’ingrédient d’un autre utilisateur est refusé (403) sans rien créer', async () => {
       const before = await counts('main');
 
       const res = await confirm('main', {
@@ -412,9 +412,11 @@ describe("Recettes : confirmation d'un import (e2e)", () => {
           { name: 'Nouveau machin', quantity: 1, unit: 'G' },
           { ingredientId: secretId, quantity: 1, unit: 'G' },
         ],
-      }).expect(404);
+      }).expect(403);
 
-      expect(body<ErrorResponse>(res).message).toBe('Ingrédient introuvable');
+      expect(body<ErrorResponse>(res).message).toBe(
+        "Tu n'as pas accès à cette ressource",
+      );
       expect(await counts('main')).toEqual(before);
     });
 
@@ -554,7 +556,7 @@ describe("Recettes : confirmation d'un import (e2e)", () => {
   });
 
   describe('identifiants et noms d’ingrédient', () => {
-    it('un UUID v4 valide mais inexistant et celui d’un autre utilisateur donnent le même code et le même message', async () => {
+    it('un UUID v4 valide mais inexistant donne 404 et celui d’un autre utilisateur 403, sans nom ni détail', async () => {
       const before = await counts('main');
 
       const unknown = await confirm('main', {
@@ -567,11 +569,14 @@ describe("Recettes : confirmation d'un import (e2e)", () => {
       });
 
       expect(unknown.status).toBe(404);
-      expect(foreign.status).toBe(404);
-      expect(unknown.body).toEqual(foreign.body);
       expect(body<ErrorResponse>(unknown).message).toBe(
         'Ingrédient introuvable',
       );
+      expect(foreign.status).toBe(403);
+      expect(body<ErrorResponse>(foreign).message).toBe(
+        "Tu n'as pas accès à cette ressource",
+      );
+      expect(JSON.stringify(foreign.body)).not.toContain('Secret');
       expect(await counts('main')).toEqual(before);
     });
 
