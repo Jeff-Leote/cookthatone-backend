@@ -1,9 +1,20 @@
 import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsPositive, IsString } from 'class-validator';
+import {
+  IsInt,
+  IsOptional,
+  IsPositive,
+  IsString,
+  MaxLength,
+} from 'class-validator';
+import { NormalizeText } from '../../common/decorators/normalize-text.decorator';
 
 export class FindRecipesQueryDto {
   @IsOptional()
+  @NormalizeText()
   @IsString({ message: 'La recherche doit être une chaîne de caractères' })
+  @MaxLength(100, {
+    message: 'La recherche ne peut pas dépasser 100 caractères',
+  })
   search?: string;
 
   @IsOptional()

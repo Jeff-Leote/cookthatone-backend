@@ -51,8 +51,24 @@ npx prisma studio    # localhost:5555
 ## Tests
 
 ```bash
-npm run test:cov
+npm run test:cov   # tests unitaires (Jest, mocks Prisma)
+npm run test:e2e   # tests e2e (Postgres + Redis locaux requis)
 ```
+
+1607 tests unitaires · 60 suites · 24 suites e2e (343 tests)
+
+Chaque suite e2e donne une adresse IP source différente à chaque requête (`X-Forwarded-For`) pour ne pas
+dépasser le limiteur de débit. Ses adresses sont `10.<préfixe>.x.y`, le préfixe étant attribué dans
+`test/support/test-ip.ts` ; une nouvelle suite y ajoute son entrée (préfixe libre, jamais d'adresse écrite
+à la main). `npm test` vérifie l'unicité des préfixes.
+
+## Sécurité
+
+- **Access token** : JWT, durée 15 min, stocké en mémoire côté client (jamais en localStorage)
+- **Refresh token** : opaque, durée 7 jours, haché SHA-256 en base ; cookie `httpOnly; SameSite=strict; path=/api/auth/` côté frontend ; rotation à chaque `/auth/refresh`
+- **Rate-limiting** : `/auth/login` limité à 5 req/min par IP ; `/auth/forgot-password` et `/auth/resend-verification` à 3 req/15 min par IP ; `/health` exclu du rate-limiter
+- **Body limit** : 10 Ko sur toutes les routes
+- **Trust proxy** activé pour les adresses Render
 
 ## Documentation API
 

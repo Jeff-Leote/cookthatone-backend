@@ -26,6 +26,7 @@ import { ForgotPasswordDto } from '../dtos/forgot-password.dto';
 import { ResetPasswordDto } from '../dtos/reset-password.dto';
 import { ResendVerificationDto } from '../dtos/resend-verification.dto';
 import { ChangePasswordDto } from '../dtos/change-password.dto';
+import { RefreshTokenDto } from '../dtos/refresh-token.dto';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard';
 import type { AuthenticatedRequest } from '../interfaces/authenticated-request.interface';
 
@@ -36,6 +37,10 @@ const BRUTE_FORCE_THROTTLE = { default: { limit: 5, ttl: 60000 } };
 // 3 requêtes par 15 minutes et par IP : évite le spam d'emails
 // (réinitialisation de mot de passe, renvoi de vérification).
 const EMAIL_SPAM_THROTTLE = { default: { limit: 3, ttl: 900000 } };
+
+// 20 renouvellements par minute et par IP : plus permissif que BRUTE_FORCE car
+// le refresh est un usage normal du client (access_token dure 15 min).
+const REFRESH_THROTTLE = { default: { limit: 20, ttl: 60000 } };
 
 @ApiTags('auth')
 @Controller('auth')
@@ -53,6 +58,28 @@ export class AuthController {
   @Throttle(BRUTE_FORCE_THROTTLE)
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
+  }
+
+  @Post('refresh')
+  @HttpCode(HttpStatus.OK)
+  @Throttle(REFRESH_THROTTLE)
+  @ApiOperation({ summary: "Renouveler le jeton d'accès via le refresh token" })
+  @ApiResponse({
+    status: 200,
+    description: 'Nouveau access_token + refresh_token (rotation)',
+  })
+  @ApiResponse({ status: 401, description: 'Refresh token invalide ou expiré' })
+  @ApiResponse({ status: 429, description: 'Trop de tentatives' })
+  refresh(@Body() dto: RefreshTokenDto) {
+    return this.authService.refresh(dto.refreshToken);
+  }
+
+  @Post('logout')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Déconnexion et révocation du refresh token' })
+  @ApiResponse({ status: 200, description: 'Déconnecté' })
+  logout(@Body() dto: RefreshTokenDto) {
+    return this.authService.logout(dto.refreshToken);
   }
 
   @Get('me')
@@ -183,13 +210,24 @@ export class AuthController {
   }
 
   private renderVerifyPage(title: string, message: string): string {
+    const t = escapeHtml(title);
+    const m = escapeHtml(message);
     return `<!doctype html>
 <html lang="fr">
-<head><meta charset="utf-8"><title>${title} — CookthatOne</title></head>
+<head><meta charset="utf-8"><title>${t} — CookthatOne</title></head>
 <body style="font-family: sans-serif; text-align: center; padding: 4rem 1rem;">
-  <h1>${title}</h1>
-  <p>${message}</p>
+  <h1>${t}</h1>
+  <p>${m}</p>
 </body>
 </html>`;
   }
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
 }

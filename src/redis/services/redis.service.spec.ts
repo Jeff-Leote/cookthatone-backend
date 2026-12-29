@@ -40,4 +40,65 @@ describe('RedisService', () => {
 
     expect(client.del).not.toHaveBeenCalled();
   });
+
+  describe('incrementWithExpiry', () => {
+    function buildWithExec(exec: jest.Mock) {
+      const chain = {
+        incr: jest.fn().mockReturnThis(),
+        expire: jest.fn().mockReturnThis(),
+        exec,
+      };
+      const client = { multi: jest.fn().mockReturnValue(chain) };
+      const service = new RedisService();
+      (service as unknown as { client: typeof client }).client = client;
+      return { service, chain };
+    }
+
+    it('incrémente et pose l’expiration dans une même transaction', async () => {
+      const { service, chain } = buildWithExec(
+        jest.fn().mockResolvedValue([
+          [null, 3],
+          [null, 1],
+        ]),
+      );
+
+      await expect(service.incrementWithExpiry('k', 60)).resolves.toBe(3);
+      expect(chain.incr).toHaveBeenCalledWith('k');
+      expect(chain.expire).toHaveBeenCalledWith('k', 60);
+    });
+
+    it('lève une erreur quand la transaction est abandonnée ou en échec', async () => {
+      await expect(
+        buildWithExec(
+          jest.fn().mockResolvedValue(null),
+        ).service.incrementWithExpiry('k', 60),
+      ).rejects.toThrow();
+      await expect(
+        buildWithExec(
+          jest.fn().mockResolvedValue([[new Error('x'), null]]),
+        ).service.incrementWithExpiry('k', 60),
+      ).rejects.toThrow();
+    });
+
+    it("lève une erreur quand seul l'EXPIRE échoue ou n'a pas posé d'expiration", async () => {
+      const incrOk: [null, number] = [null, 4];
+      await expect(
+        buildWithExec(
+          jest.fn().mockResolvedValue([incrOk, [new Error('expire'), null]]),
+        ).service.incrementWithExpiry('k', 60),
+      ).rejects.toThrow('Expiration Redis échouée');
+      // EXPIRE renvoie 0 quand la clé n'existe plus : aucune expiration posée.
+      await expect(
+        buildWithExec(
+          jest.fn().mockResolvedValue([incrOk, [null, 0]]),
+        ).service.incrementWithExpiry('k', 60),
+      ).rejects.toThrow('Expiration Redis échouée');
+      // Résultat d'EXPIRE absent de la réponse.
+      await expect(
+        buildWithExec(
+          jest.fn().mockResolvedValue([incrOk]),
+        ).service.incrementWithExpiry('k', 60),
+      ).rejects.toThrow('Expiration Redis échouée');
+    });
+  });
 });

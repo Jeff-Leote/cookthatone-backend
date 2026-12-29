@@ -1,7 +1,29 @@
-import { IsEnum, IsNumber, IsOptional, IsPositive, Max } from 'class-validator';
+import {
+  IsEnum,
+  IsNotEmpty,
+  IsNumber,
+  IsOptional,
+  IsPositive,
+  IsString,
+  Max,
+  MaxLength,
+} from 'class-validator';
 import { Unit } from '@prisma/client';
+import { Capitalize } from '../../common/decorators/capitalize.decorator';
+import { Sanitize } from '../../common/decorators/sanitize.decorator';
+import { MAX_INGREDIENT_NAME_LENGTH } from '../../common/limits';
 
 export class UpdateIngredientDto {
+  @IsOptional()
+  @Sanitize()
+  @Capitalize()
+  @IsString({ message: 'Le nom doit être une chaîne de caractères' })
+  @IsNotEmpty({ message: 'Le nom est requis' })
+  @MaxLength(MAX_INGREDIENT_NAME_LENGTH, {
+    message: `Le nom ne peut pas dépasser ${MAX_INGREDIENT_NAME_LENGTH} caractères`,
+  })
+  name?: string;
+
   @IsOptional()
   @IsEnum(Unit, { message: "L'unité par défaut n'est pas valide" })
   defaultUnit?: Unit;

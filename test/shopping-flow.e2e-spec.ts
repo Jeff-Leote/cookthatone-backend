@@ -81,8 +81,14 @@ describe('Parcours liste de courses (e2e)', () => {
   // Deux jours consécutifs proches dans le futur : indépendants de la date
   // du jour d'exécution, jamais en conflit avec une donnée déjà existante
   // puisque les utilisateurs de test sont créés à la volée.
-  const day1 = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000);
-  const day2 = new Date(Date.now() + 11 * 24 * 60 * 60 * 1000);
+  // Si +10 jours tombe un dimanche, on recule d'un jour (samedi) : samedi et
+  // dimanche sont dans la même semaine lun-dim pour splitIntoWeeks, alors que
+  // dimanche+lundi sont dans deux semaines différentes → deux listes séparées.
+  const MS_PER_DAY = 24 * 60 * 60 * 1000;
+  const base = new Date(Date.now() + 10 * MS_PER_DAY);
+  const day1 =
+    base.getUTCDay() === 0 ? new Date(base.getTime() - MS_PER_DAY) : base;
+  const day2 = new Date(day1.getTime() + MS_PER_DAY);
   const isoDate = (d: Date) => d.toISOString().slice(0, 10);
 
   beforeAll(async () => {
@@ -470,12 +476,12 @@ describe('Parcours liste de courses (e2e)', () => {
       );
     });
 
-    it("refuse un ingrédient qui n'appartient pas à l'utilisateur (404)", async () => {
+    it("refuse un ingrédient qui n'appartient pas à l'utilisateur (403)", async () => {
       await request(server)
         .post('/stock')
         .set('Authorization', `Bearer ${token2}`)
         .send({ ingredientId: rizId, quantity: 1, unit: 'KG' })
-        .expect(404);
+        .expect(403);
     });
 
     it("convertit le stock quand l'unité de l'ingrédient change dans la même famille (g vers kg)", async () => {
@@ -515,12 +521,12 @@ describe('Parcours liste de courses (e2e)', () => {
       );
     });
 
-    it("refuse de modifier l'ingrédient d'un autre utilisateur (404)", async () => {
+    it("refuse de modifier l'ingrédient d'un autre utilisateur (403)", async () => {
       await request(server)
         .patch(`/ingredients/${rizId}`)
         .set('Authorization', `Bearer ${token2}`)
         .send({ defaultUnit: 'KG' })
-        .expect(404);
+        .expect(403);
     });
 
     it('génère la liste en comparant le besoin (kg) au stock converti (g)', async () => {
