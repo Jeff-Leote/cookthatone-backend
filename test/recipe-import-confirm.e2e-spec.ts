@@ -13,6 +13,7 @@ import { ConfirmConcurrencyService } from '../src/recipe-import/services/confirm
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { RedisService } from '../src/redis/services/redis.service';
 import { EmailService } from '../src/email/services/email.service';
+import { ipSource } from './support/test-ip';
 import { URL_FETCH_TRANSPORT } from '../src/url-fetcher/url-fetcher.constants';
 import type {
   TransportRequest,
@@ -115,8 +116,7 @@ describe("Recettes : confirmation d'un import (e2e)", () => {
   const ids: Record<Who, string> = { main: '', other: '', flow: '' };
 
   // Limiteurs de débit : une IP source distincte par requête (voir `trust proxy`).
-  let requestCount = 0;
-  const nextIp = () => `10.3.${requestCount >> 8}.${requestCount++ & 255}`;
+  const nextIp = ipSource('recipe-import-confirm');
   const authHeaders = (who: Who) => ({
     Authorization: `Bearer ${tokens[who]}`,
     'X-Forwarded-For': nextIp(),

@@ -6,6 +6,7 @@ import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/services/prisma.service';
 import { EmailService } from '../src/email/services/email.service';
+import { fixedIp } from './support/test-ip';
 
 interface AuthResponse {
   access_token: string;
@@ -27,11 +28,10 @@ describe("Limiteur de débit de l'aperçu d'import (e2e)", () => {
     pseudo: `e2ethr${suffix}`,
     password: 'motdepasse123',
   };
-  // IP propres à cette suite (compteurs en mémoire, mais le TTL est de 60 s).
-  const octet2 = (Date.now() >> 16) & 255;
-  const octet3 = (Date.now() >> 8) & 255;
-  const FIXED_IP = `10.${octet2}.${octet3}.50`;
-  const OTHER_IP = `10.${octet2}.${octet3}.51`;
+  // IP propres à cette suite : les compteurs du limiteur sont en mémoire, dans
+  // l'application créée par la suite, donc neufs à chaque exécution.
+  const FIXED_IP = fixedIp('recipe-import-throttle', 50);
+  const OTHER_IP = fixedIp('recipe-import-throttle', 51);
 
   const preview = (ip: string) =>
     request(server)
@@ -61,7 +61,7 @@ describe("Limiteur de débit de l'aperçu d'import (e2e)", () => {
 
     await request(server)
       .post('/auth/register')
-      .set('X-Forwarded-For', `10.${octet2}.${octet3}.52`)
+      .set('X-Forwarded-For', fixedIp('recipe-import-throttle', 52))
       .send(user)
       .expect(201);
     await prisma.user.update({
@@ -70,7 +70,7 @@ describe("Limiteur de débit de l'aperçu d'import (e2e)", () => {
     });
     const login = await request(server)
       .post('/auth/login')
-      .set('X-Forwarded-For', `10.${octet2}.${octet3}.53`)
+      .set('X-Forwarded-For', fixedIp('recipe-import-throttle', 53))
       .send(user);
     token = (login.body as AuthResponse).access_token;
   });
