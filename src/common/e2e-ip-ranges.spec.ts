@@ -46,9 +46,8 @@ describe('Plages IP des suites e2e (registre)', () => {
     expect(findPrefixProblems({ a: 0, b: 255 })).toEqual([]);
   });
 
-  it('réserve le préfixe 13 (PR #162, ticket #145)', () => {
-    expect(RESERVED_IP_PREFIXES).toContain(13);
-    expect(Object.values(IP_PREFIXES)).not.toContain(13);
+  it('attribue le préfixe 13 à la suite des quasi-doublons (ticket #145)', () => {
+    expect(IP_PREFIXES['ingredient-quasi-doublons']).toBe(13);
   });
 
   it('garde les préfixes déjà utilisés par les suites existantes', () => {

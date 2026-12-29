@@ -62,9 +62,11 @@ export class IngredientsService {
     }
   }
 
-  // Le nom est unique par utilisateur, casse comprise (index sur lower(name)) :
-  // une violation d'unicité devient un conflit lisible, toute autre erreur
-  // remonte telle quelle.
+  // Le nom est unique par utilisateur à la casse, aux accents, à « œ » et au
+  // pluriel simple près (index sur ingredient_match_key(name), #145) : le code
+  // ne refait pas ce contrôle, la base le garantit même entre deux requêtes
+  // simultanées. Une violation devient un conflit lisible sans le détail de la
+  // base (qui contient le nom normalisé) ; toute autre erreur remonte telle quelle.
   private translateDuplicate(error: unknown): unknown {
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&

@@ -28,6 +28,7 @@ export const IP_PREFIXES = {
   capitalize: 10,
   'sanitize-entites': 11,
   'suppression-repas-valide': 12,
+  'ingredient-quasi-doublons': 13,
   cors: 14,
   'plafond-lignes-recette': 15,
   'limiteur-message': 16,
@@ -39,10 +40,9 @@ export const IP_PREFIXES = {
   'regeneration-courses-simultanee': 22,
 } as const satisfies Record<string, number>;
 
-// Préfixes déjà attribués à des suites qui ne sont pas encore sur cette branche :
-// 13 pour les deux suites de la PR #162 (ticket #145). À retirer d'ici le jour où
-// ces suites entrent dans `IP_PREFIXES`.
-export const RESERVED_IP_PREFIXES: readonly number[] = [13];
+// Préfixes déjà attribués à des suites qui ne sont pas encore sur cette branche
+// (à retirer d'ici le jour où ces suites entrent dans `IP_PREFIXES`).
+export const RESERVED_IP_PREFIXES: readonly number[] = [];
 
 export type SuiteName = keyof typeof IP_PREFIXES;
 
