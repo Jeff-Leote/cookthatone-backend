@@ -36,6 +36,7 @@ export const IP_PREFIXES = {
   throttle: 19,
   'recipe-import-throttle': 20,
   'recipe-import-confirm-throttle': 21,
+  'regeneration-courses-simultanee': 22,
 } as const satisfies Record<string, number>;
 
 // Préfixes déjà attribués à des suites qui ne sont pas encore sur cette branche :

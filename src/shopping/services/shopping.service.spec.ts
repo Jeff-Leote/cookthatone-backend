@@ -283,6 +283,7 @@ describe('ShoppingService', () => {
       { id: 'ingredient-1', defaultUnit: Unit.G },
     ]);
     prisma.shoppingItem.deleteMany.mockResolvedValue({ count: 0 });
+    prisma.shoppingList.updateMany.mockResolvedValue({ count: 1 });
     prisma.shoppingList.update.mockImplementation(
       (args: { data: { items?: { create: unknown[] } } }) =>
         Promise.resolve({ ...ownedList, items: args.data.items?.create ?? [] }),
@@ -995,6 +996,7 @@ describe('ShoppingService', () => {
         },
       );
       prisma.shoppingItem.deleteMany.mockResolvedValue({ count: 0 });
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 1 });
       prisma.shoppingList.delete.mockResolvedValue({});
 
       const result = await service.generate('user-1', {
@@ -1090,6 +1092,281 @@ describe('ShoppingService', () => {
       );
       expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(prisma.shoppingList.create).not.toHaveBeenCalled();
+    });
+  });
+
+  // Régénérer une liste existante prend ses verrous dans le même ordre que
+  // validate() et unvalidate() : la liste d'abord, puis ses articles (#148).
+  describe('generate() : régénération et validation simultanées (#148)', () => {
+    const period = {
+      periodStart: new Date('2026-07-06'),
+      periodEnd: new Date('2026-07-06'),
+    };
+    const entry = {
+      plannedDate: new Date('2026-07-06'),
+      servings: 2,
+      recipe: {
+        title: 'Recette',
+        servings: 2,
+        recipeIngredients: [
+          { ingredientId: 'ingredient-1', quantity: 500, unit: Unit.G },
+        ],
+      },
+    };
+    const VALIDATED_MESSAGE =
+      'Cette liste de courses est déjà validée, dévalidez-la avant de la régénérer';
+    const lockTimeout = () =>
+      Object.assign(new Error('canceling statement due to lock timeout'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '55P03', kind: 'postgres' },
+      });
+    const deadlock = () =>
+      Object.assign(new Error('deadlock detected'), {
+        name: 'DriverAdapterError',
+        cause: { originalCode: '40P01', kind: 'postgres' },
+      });
+    const prismaError = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError('erreur', {
+        code,
+        clientVersion: '7.8.0',
+      });
+    const twoWeeksOfEntries = (start: Date) =>
+      Array.from({ length: 14 }, (_, day) => ({
+        ...entry,
+        plannedDate: new Date(start.getTime() + day * 24 * 60 * 60 * 1000),
+      }));
+
+    // Journal commun : l'ordre exact des accès de la transaction.
+    let journal: string[];
+
+    // Liste existante pour chaque plage exacte « début|fin » (jours ISO) donnée.
+    const existingByRange = (lists: Record<string, string>) =>
+      prisma.shoppingList.findFirst.mockImplementation(
+        (args: {
+          where: { id?: unknown; periodStart?: Date; periodEnd?: Date };
+        }) => {
+          const { id, periodStart, periodEnd } = args.where;
+          const key =
+            periodStart instanceof Date && periodEnd instanceof Date
+              ? `${periodStart.toISOString().slice(0, 10)}|${periodEnd.toISOString().slice(0, 10)}`
+              : '';
+          return Promise.resolve(
+            id || !(key in lists) ? null : { ...ownedList, id: lists[key] },
+          );
+        },
+      );
+
+    beforeEach(() => {
+      journal = [];
+      prisma.calendarEntry.findMany.mockResolvedValue([entry]);
+      prisma.stock.findMany.mockResolvedValue([]);
+      prisma.ingredient.findMany.mockResolvedValue([
+        { id: 'ingredient-1', name: 'Farine', defaultUnit: Unit.G },
+      ]);
+      // Une liste non validée existe pour exactement cette période.
+      prisma.shoppingList.findFirst.mockImplementation(
+        (args: { where: { id?: unknown } }) =>
+          Promise.resolve(args.where.id ? null : { ...ownedList }),
+      );
+      prisma.$queryRaw = jest.fn().mockImplementation((parts: string[]) => {
+        journal.push(
+          parts.join('?').includes('set_config')
+            ? 'délai de verrou'
+            : 'verrou utilisateur',
+        );
+        return Promise.resolve([]);
+      });
+      prisma.shoppingList.updateMany.mockImplementation(
+        (args: { where: { id: string } }) => {
+          journal.push(`liste réclamée ${args.where.id}`);
+          return Promise.resolve({ count: 1 });
+        },
+      );
+      prisma.shoppingItem.deleteMany.mockImplementation(
+        (args: { where: { listId: string } }) => {
+          journal.push(`articles supprimés ${args.where.listId}`);
+          return Promise.resolve({ count: 1 });
+        },
+      );
+      prisma.shoppingList.update.mockImplementation(
+        (args: { where: { id: string } }) => {
+          journal.push(`liste mise à jour ${args.where.id}`);
+          return Promise.resolve({ ...ownedList, items: [] });
+        },
+      );
+      prisma.shoppingList.delete.mockImplementation(() => {
+        journal.push('liste supprimée');
+        return Promise.resolve({});
+      });
+    });
+
+    it('réclame la liste avant de supprimer ses articles, puis la met à jour', async () => {
+      await service.generate('user-1', period);
+
+      expect(journal).toEqual([
+        'délai de verrou',
+        'liste réclamée list-1',
+        'articles supprimés list-1',
+        'liste mise à jour list-1',
+      ]);
+      expect(prisma.shoppingList.updateMany).toHaveBeenCalledWith({
+        where: { id: 'list-1', userId: 'user-1', validated: false },
+        data: { validated: false },
+      });
+    });
+
+    it('ne prend ni le verrou de stock ni la file d’écritures de stock (il ne fait que lire le stock)', async () => {
+      const run = jest.spyOn(queue, 'run');
+
+      await service.generate('user-1', period);
+
+      expect(run).not.toHaveBeenCalled();
+      expect(journal).not.toContain('verrou utilisateur');
+    });
+
+    it('réclame plusieurs listes dans l’ordre croissant de leur identifiant', async () => {
+      const start = new Date('2026-07-06');
+      const end = new Date('2026-07-19');
+      prisma.calendarEntry.findMany.mockResolvedValue(twoWeeksOfEntries(start));
+      // Semaine 1 : « list-b », semaine 2 : « list-a » (ordre inverse des ids).
+      existingByRange({
+        '2026-07-06|2026-07-12': 'list-b',
+        '2026-07-13|2026-07-19': 'list-a',
+      });
+
+      await service.generate('user-1', { periodStart: start, periodEnd: end });
+
+      expect(
+        journal.filter((line) => line.startsWith('liste réclamée')),
+      ).toEqual(['liste réclamée list-a', 'liste réclamée list-b']);
+      expect(journal.indexOf('liste réclamée list-b')).toBeLessThan(
+        journal.indexOf('articles supprimés list-b'),
+      );
+    });
+
+    it('réclame la liste d’une ancienne période complète avant de la supprimer', async () => {
+      const start = new Date('2026-07-06');
+      const end = new Date('2026-07-19');
+      prisma.calendarEntry.findMany.mockResolvedValue(twoWeeksOfEntries(start));
+      existingByRange({ '2026-07-06|2026-07-19': 'legacy-list' });
+      prisma.shoppingList.create.mockResolvedValue({ ...ownedList, items: [] });
+
+      await service.generate('user-1', { periodStart: start, periodEnd: end });
+
+      expect(journal.slice(0, 4)).toEqual([
+        'délai de verrou',
+        'liste réclamée legacy-list',
+        'articles supprimés legacy-list',
+        'liste supprimée',
+      ]);
+    });
+
+    it('liste validée entre la lecture et la transaction : 409 avec le message habituel, rien n’est supprimé', async () => {
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 0 });
+      prisma.shoppingList.findUnique.mockResolvedValue({
+        ...ownedList,
+        validated: true,
+      });
+
+      const attempt = service.generate('user-1', period);
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toThrow(VALIDATED_MESSAGE);
+      expect(prisma.shoppingItem.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.shoppingList.update).not.toHaveBeenCalled();
+      expect(prisma.shoppingList.create).not.toHaveBeenCalled();
+    });
+
+    it('liste déjà validée à la lecture : même message, aucune transaction', async () => {
+      prisma.shoppingList.findFirst.mockResolvedValue({
+        ...ownedList,
+        validated: true,
+      });
+
+      await expect(service.generate('user-1', period)).rejects.toThrow(
+        VALIDATED_MESSAGE,
+      );
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('liste supprimée entre la lecture et la transaction : 409 lisible, rien n’est écrit', async () => {
+      prisma.shoppingList.updateMany.mockResolvedValue({ count: 0 });
+      prisma.shoppingList.findUnique.mockResolvedValue(null);
+
+      const attempt = service.generate('user-1', period);
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toThrow(CONCURRENT_OPERATION_MESSAGE);
+      expect(prisma.shoppingItem.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.shoppingList.create).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['interblocage PostgreSQL (40P01)', deadlock],
+      ['conflit d’écriture (P2034)', () => prismaError('P2034')],
+      ['ligne disparue (P2025)', () => prismaError('P2025')],
+    ])('%s pendant la régénération : 409 lisible', async (_name, makeError) => {
+      prisma.shoppingList.update.mockRejectedValue(makeError());
+
+      const attempt = service.generate('user-1', period);
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toThrow(CONCURRENT_OPERATION_MESSAGE);
+    });
+
+    it('interblocage pendant la suppression des articles : 409 lisible', async () => {
+      prisma.shoppingItem.deleteMany.mockRejectedValue(deadlock());
+
+      await expect(service.generate('user-1', period)).rejects.toThrow(
+        new ConflictException(CONCURRENT_OPERATION_MESSAGE),
+      );
+    });
+
+    it('verrou de la liste non obtenu à temps : 503, rien n’est supprimé', async () => {
+      prisma.shoppingList.updateMany.mockRejectedValue(lockTimeout());
+
+      const attempt = service.generate('user-1', period);
+
+      await expect(attempt).rejects.toBeInstanceOf(StockBusyException);
+      await expect(attempt).rejects.toThrow(STOCK_BUSY_MESSAGE);
+      expect(prisma.shoppingItem.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('transaction expirée (P2028) : 503', async () => {
+      prisma.shoppingList.update.mockRejectedValue(prismaError('P2028'));
+
+      await expect(service.generate('user-1', period)).rejects.toBeInstanceOf(
+        StockBusyException,
+      );
+    });
+
+    it('chevauchement détecté par la base : message inchangé', async () => {
+      prisma.shoppingList.update.mockRejectedValue(
+        new Error('violates exclusion constraint "shopping_lists_no_overlap"'),
+      );
+
+      await expect(service.generate('user-1', period)).rejects.toThrow(
+        new ConflictException(
+          'Cette période chevauche une liste de courses existante',
+        ),
+      );
+    });
+
+    it('ne déguise pas une autre erreur en conflit', async () => {
+      const unexpected = new Error('panne');
+      prisma.shoppingList.update.mockRejectedValue(unexpected);
+
+      await expect(service.generate('user-1', period)).rejects.toBe(unexpected);
+    });
+
+    it('première génération (aucune liste existante) : aucune liste à réclamer', async () => {
+      prisma.shoppingList.findFirst.mockResolvedValue(null);
+      prisma.shoppingList.create.mockResolvedValue({ ...ownedList, items: [] });
+
+      await service.generate('user-1', period);
+
+      expect(prisma.shoppingList.updateMany).not.toHaveBeenCalled();
+      expect(prisma.shoppingList.create).toHaveBeenCalledTimes(1);
     });
   });
 
