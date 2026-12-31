@@ -8,6 +8,11 @@ import {
 import { Prisma, Unit } from '@prisma/client';
 import { IngredientsService } from '../../ingredients/services/ingredients.service';
 import { PrismaService } from '../../prisma/services/prisma.service';
+import {
+  limitLockWait,
+  rethrowStockWriteFailure,
+} from '../../common/concurrency';
+import { MAX_INGREDIENTS, MAX_INGREDIENTS_MESSAGE } from '../../common/limits';
 import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
 import {
   areUnitsCompatible,
@@ -25,6 +30,7 @@ const UNIQUE_CONSTRAINT_VIOLATION = 'P2002';
 const RECORD_NOT_FOUND = 'P2025';
 const FOREIGN_KEY_CONSTRAINT_VIOLATION = 'P2003';
 const RECIPE_LIST_CACHE_TTL_SECONDS = 30;
+const DUPLICATE_INGREDIENT_MESSAGE = 'Cet ingrédient est déjà dans la recette';
 
 function cachePrefix(userId: string): string {
   return `recipes:${userId}:`;
@@ -177,6 +183,10 @@ export class RecipesService {
     await this.redis.deleteByPrefix(cachePrefix(userId));
   }
 
+  // Ordre des refus : recette (404/403), ingrédient (404/403), unité (400), puis,
+  // dans la transaction, doublon (409) avant plafond (400), enfin l'écriture. Le
+  // doublon passe avant le plafond pour garder la réponse d'avant le plafond
+  // (409) sur une recette pleine : le plafond ne vise que les nouvelles lignes.
   async addIngredient(
     userId: string,
     recipeId: string,
@@ -186,24 +196,61 @@ export class RecipesService {
     await this.assertIngredientUnits(this.prisma, userId, [dto]);
 
     try {
-      return await this.prisma.recipeIngredient.create({
-        data: {
-          recipeId,
-          ingredientId: dto.ingredientId,
-          quantity: dto.quantity,
-          unit: dto.unit,
-        },
-        include: { ingredient: true },
+      return await this.prisma.$transaction(async (tx) => {
+        await limitLockWait(tx);
+        // Première écriture de la transaction : elle prend le verrou de la ligne
+        // de la recette jusqu'à la fin. Deux ajouts simultanés passent l'un
+        // après l'autre et le second compte après le premier (sans cela, deux
+        // ajouts à 99 lignes donneraient 101 lignes).
+        await tx.recipe.update({
+          where: { id: recipeId },
+          data: { updatedAt: new Date() },
+        });
+        await this.assertRoomForIngredient(tx, recipeId, dto.ingredientId);
+        return tx.recipeIngredient.create({
+          data: {
+            recipeId,
+            ingredientId: dto.ingredientId,
+            quantity: dto.quantity,
+            unit: dto.unit,
+          },
+          include: { ingredient: true },
+        });
       });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === UNIQUE_CONSTRAINT_VIOLATION
       ) {
-        throw new ConflictException('Cet ingrédient est déjà dans la recette');
+        throw new ConflictException(DUPLICATE_INGREDIENT_MESSAGE);
       }
-      throw this.translateMissingIngredient(error);
+      const missing = this.translateMissingIngredient(error);
+      if (missing !== error) {
+        throw missing;
+      }
+      // Verrou non obtenu à temps (503), conflit de concurrence (409) ; toute
+      // autre erreur, dont les refus ci-dessus, est relancée telle quelle.
+      return rethrowStockWriteFailure(error);
     }
+  }
+
+  // Refuse la ligne qui ferait dépasser le plafond. Une recette déjà au-dessus
+  // (créée avant le plafond) n'accepte plus d'ajout mais reste modifiable.
+  // À appeler une fois le verrou de la recette pris.
+  private async assertRoomForIngredient(
+    tx: Prisma.TransactionClient,
+    recipeId: string,
+    ingredientId: string,
+  ) {
+    const count = await tx.recipeIngredient.count({ where: { recipeId } });
+    if (count < MAX_INGREDIENTS) return;
+    const existing = await tx.recipeIngredient.findUnique({
+      where: { recipeId_ingredientId: { recipeId, ingredientId } },
+    });
+    if (existing) {
+      throw new ConflictException(DUPLICATE_INGREDIENT_MESSAGE);
+    }
+    throw new BadRequestException(MAX_INGREDIENTS_MESSAGE);
   }
 
   // Modifie la quantité et/ou l'unité d'une ligne existante, avec le même
