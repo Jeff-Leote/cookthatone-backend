@@ -10,3 +10,7 @@ export const MAX_INGREDIENT_NAME_LENGTH = 120;
 // contrôles et les écritures d'une seule requête.
 export const MAX_INGREDIENTS = 100;
 export const MAX_STEPS = 100;
+
+// Message unique du plafond de lignes d'ingrédients : saisie en une fois (DTO) et
+// ajout d'une ligne à une recette existante (service) répondent la même phrase.
+export const MAX_INGREDIENTS_MESSAGE = `La recette ne peut pas avoir plus de ${MAX_INGREDIENTS} ingrédients`;

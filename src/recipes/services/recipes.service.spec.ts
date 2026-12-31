@@ -1,11 +1,17 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma, Unit } from '@prisma/client';
-import { ACCESS_DENIED_MESSAGE } from '../../common/messages';
+import { MAX_INGREDIENTS } from '../../common/limits';
+import {
+  ACCESS_DENIED_MESSAGE,
+  CONCURRENT_OPERATION_MESSAGE,
+} from '../../common/messages';
 import { IngredientsService } from '../../ingredients/services/ingredients.service';
 import { PrismaService } from '../../prisma/services/prisma.service';
 import { RedisService } from '../../redis/services/redis.service';
@@ -27,9 +33,12 @@ describe('RecipesService', () => {
     };
     recipeIngredient: {
       create: jest.Mock;
+      count: jest.Mock;
       findUnique: jest.Mock;
       update: jest.Mock;
     };
+    $transaction: jest.Mock;
+    $queryRaw: jest.Mock;
   };
   // Le contrôle d'appartenance est celui d'IngredientsService (testé dans son
   // propre fichier) : ici on vérifie qu'il est appelé et que son refus arrête
@@ -57,9 +66,16 @@ describe('RecipesService', () => {
       },
       recipeIngredient: {
         create: jest.fn(),
+        count: jest.fn().mockResolvedValue(0),
         findUnique: jest.fn(),
         update: jest.fn(),
       },
+      // Le client de transaction est le mock lui-même : les écritures de la
+      // transaction se lisent sur les mêmes fonctions.
+      $transaction: jest.fn((callback: (tx: unknown) => unknown) =>
+        callback(prisma),
+      ),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     };
     ingredients = {
       // L'unité de l'ingrédient est définitive : les lignes de recette doivent
@@ -808,6 +824,238 @@ describe('RecipesService', () => {
           quantity: 3,
         }),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  // Ticket #164 (hors jeu d'essai T01-T21) : plafond de lignes à l'ajout d'un
+  // ingrédient à une recette existante.
+  describe('plafond de lignes à l’ajout d’un ingrédient (#164)', () => {
+    const MESSAGE = 'La recette ne peut pas avoir plus de 100 ingrédients';
+    const line = {
+      ingredientId: 'ingredient-1',
+      quantity: 2,
+      unit: Unit.PIECE,
+    };
+    const prismaError = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError('erreur', {
+        code,
+        clientVersion: '7.8.0',
+      });
+
+    beforeEach(() => {
+      prisma.recipe.findUnique.mockResolvedValue(ownedRecipe);
+      prisma.recipe.update.mockResolvedValue(ownedRecipe);
+      prisma.recipeIngredient.create.mockResolvedValue({ id: 'line-1' });
+    });
+
+    it('accepte la ligne qui amène la recette à 100 (99 déjà présentes)', async () => {
+      prisma.recipeIngredient.count.mockResolvedValue(MAX_INGREDIENTS - 1);
+
+      await expect(
+        service.addIngredient('user-1', 'recipe-1', line),
+      ).resolves.toEqual({ id: 'line-1' });
+      expect(prisma.recipeIngredient.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('prend d’abord le verrou de la recette, puis compte, puis écrit, dans une seule transaction', async () => {
+      prisma.recipeIngredient.count.mockResolvedValue(3);
+
+      await service.addIngredient('user-1', 'recipe-1', line);
+
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      const order = (mock: jest.Mock) => mock.mock.invocationCallOrder[0];
+      expect(order(prisma.$queryRaw)).toBeLessThan(order(prisma.recipe.update));
+      expect(order(prisma.recipe.update)).toBeLessThan(
+        order(prisma.recipeIngredient.count),
+      );
+      expect(order(prisma.recipeIngredient.count)).toBeLessThan(
+        order(prisma.recipeIngredient.create),
+      );
+      expect(prisma.recipe.update).toHaveBeenCalledWith({
+        where: { id: 'recipe-1' },
+        data: { updatedAt: expect.any(Date) as Date },
+      });
+    });
+
+    it.each([MAX_INGREDIENTS, MAX_INGREDIENTS + 1])(
+      'refuse la ligne quand la recette en a déjà %i (400, message exact, rien d’écrit)',
+      async (existing) => {
+        prisma.recipeIngredient.count.mockResolvedValue(existing);
+        prisma.recipeIngredient.findUnique.mockResolvedValue(null);
+
+        const attempt = service.addIngredient('user-1', 'recipe-1', line);
+
+        await expect(attempt).rejects.toBeInstanceOf(BadRequestException);
+        await expect(attempt).rejects.toThrow(MESSAGE);
+        expect(prisma.recipeIngredient.create).not.toHaveBeenCalled();
+      },
+    );
+
+    it('après suppression de lignes, l’ajout repasse (compte relu à chaque appel)', async () => {
+      prisma.recipeIngredient.findUnique.mockResolvedValue(null);
+      prisma.recipeIngredient.count
+        .mockResolvedValueOnce(MAX_INGREDIENTS)
+        .mockResolvedValueOnce(MAX_INGREDIENTS - 2);
+
+      await expect(
+        service.addIngredient('user-1', 'recipe-1', line),
+      ).rejects.toThrow(MESSAGE);
+      await expect(
+        service.addIngredient('user-1', 'recipe-1', line),
+      ).resolves.toEqual({ id: 'line-1' });
+    });
+
+    it('un ingrédient déjà présent reste un 409 « déjà dans la recette », même sur une recette pleine (doublon testé avant le plafond)', async () => {
+      prisma.recipeIngredient.count.mockResolvedValue(MAX_INGREDIENTS);
+      prisma.recipeIngredient.findUnique.mockResolvedValue({ id: 'line-9' });
+
+      const attempt = service.addIngredient('user-1', 'recipe-1', line);
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toThrow(
+        'Cet ingrédient est déjà dans la recette',
+      );
+      expect(prisma.recipeIngredient.create).not.toHaveBeenCalled();
+    });
+
+    it('un doublon sous le plafond reste un 409 (contrainte unique)', async () => {
+      prisma.recipeIngredient.count.mockResolvedValue(5);
+      prisma.recipeIngredient.create.mockRejectedValue(prismaError('P2002'));
+
+      await expect(
+        service.addIngredient('user-1', 'recipe-1', line),
+      ).rejects.toThrow('Cet ingrédient est déjà dans la recette');
+    });
+
+    describe('ordre des contrôles : aucun refus d’avant n’est masqué par le plafond', () => {
+      beforeEach(() => {
+        prisma.recipeIngredient.count.mockResolvedValue(MAX_INGREDIENTS);
+        prisma.recipeIngredient.findUnique.mockResolvedValue(null);
+      });
+
+      it('recette inconnue : 404', async () => {
+        prisma.recipe.findUnique.mockResolvedValue(null);
+
+        await expect(
+          service.addIngredient('user-1', 'recipe-1', line),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('recette d’un autre utilisateur : 403', async () => {
+        prisma.recipe.findUnique.mockResolvedValue({
+          ...ownedRecipe,
+          userId: 'user-2',
+        });
+
+        await expect(
+          service.addIngredient('user-1', 'recipe-1', line),
+        ).rejects.toThrow(new ForbiddenException(ACCESS_DENIED_MESSAGE));
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('ingrédient d’un autre utilisateur : 403', async () => {
+        ingredients.ensureOwnedIngredients.mockRejectedValueOnce(
+          new ForbiddenException(ACCESS_DENIED_MESSAGE),
+        );
+
+        await expect(
+          service.addIngredient('user-1', 'recipe-1', line),
+        ).rejects.toThrow(new ForbiddenException(ACCESS_DENIED_MESSAGE));
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('unité incompatible : 400 sur l’unité, pas sur le plafond', async () => {
+        const attempt = service.addIngredient('user-1', 'recipe-1', {
+          ...line,
+          unit: Unit.KG,
+        });
+
+        await expect(attempt).rejects.toBeInstanceOf(BadRequestException);
+        await expect(attempt).rejects.not.toThrow(MESSAGE);
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('concurrence', () => {
+      // Simule le verrou de ligne : une transaction attend la fin de la
+      // précédente avant sa première écriture (la mise à jour de la recette).
+      const lines = { count: MAX_INGREDIENTS - 1 };
+      let lockQueue: Promise<void>;
+
+      beforeEach(() => {
+        lines.count = MAX_INGREDIENTS - 1;
+        lockQueue = Promise.resolve();
+        prisma.recipeIngredient.findUnique.mockResolvedValue(null);
+        prisma.recipeIngredient.count.mockImplementation(() =>
+          Promise.resolve(lines.count),
+        );
+        prisma.recipeIngredient.create.mockImplementation(() => {
+          lines.count += 1;
+          return Promise.resolve({ id: 'line-new' });
+        });
+        prisma.$transaction.mockImplementation(
+          async (callback: (tx: unknown) => Promise<unknown>) => {
+            const previous = lockQueue;
+            let release: () => void = () => undefined;
+            lockQueue = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            prisma.recipe.update.mockImplementationOnce(async () => {
+              await previous;
+              return ownedRecipe;
+            });
+            try {
+              return await callback(prisma);
+            } finally {
+              release();
+            }
+          },
+        );
+      });
+
+      it('deux ajouts simultanés à 99 lignes : un seul réussit, jamais 101 lignes', async () => {
+        const results = await Promise.allSettled([
+          service.addIngredient('user-1', 'recipe-1', line),
+          service.addIngredient('user-1', 'recipe-1', line),
+        ]);
+
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+        const refused = results.find((r) => r.status === 'rejected');
+        expect(refused?.reason).toBeInstanceOf(BadRequestException);
+        expect(lines.count).toBe(MAX_INGREDIENTS);
+      });
+    });
+
+    describe('échecs de la transaction', () => {
+      beforeEach(() => {
+        prisma.recipeIngredient.count.mockResolvedValue(1);
+      });
+
+      it('verrou non obtenu à temps ou transaction expirée : 503, rien d’écrit', async () => {
+        prisma.recipe.update.mockRejectedValue(prismaError('P2028'));
+
+        await expect(
+          service.addIngredient('user-1', 'recipe-1', line),
+        ).rejects.toBeInstanceOf(ServiceUnavailableException);
+        expect(prisma.recipeIngredient.create).not.toHaveBeenCalled();
+      });
+
+      it('conflit d’écriture : 409 « autre opération en cours »', async () => {
+        prisma.recipe.update.mockRejectedValue(prismaError('P2034'));
+
+        await expect(
+          service.addIngredient('user-1', 'recipe-1', line),
+        ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+      });
+
+      it('recette supprimée entre le contrôle et le verrou : 409, pas de 500', async () => {
+        prisma.recipe.update.mockRejectedValue(prismaError('P2025'));
+
+        await expect(
+          service.addIngredient('user-1', 'recipe-1', line),
+        ).rejects.toThrow(new ConflictException(CONCURRENT_OPERATION_MESSAGE));
+      });
     });
   });
 });

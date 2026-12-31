@@ -33,6 +33,7 @@ import { Sanitize } from '../../common/decorators/sanitize.decorator';
 import {
   MAX_DESCRIPTION_LENGTH,
   MAX_INGREDIENT_NAME_LENGTH,
+  MAX_INGREDIENTS_MESSAGE,
   MAX_STEP_LENGTH,
   MAX_TITLE_LENGTH,
 } from '../../common/limits';
@@ -208,7 +209,7 @@ export class ConfirmImportDto {
   @IsArray({ message: 'Les ingrédients doivent être une liste' })
   @ArrayMinSize(1, { message: 'La recette doit avoir au moins un ingrédient' })
   @ArrayMaxSize(MAX_INGREDIENTS, {
-    message: `La recette ne peut pas avoir plus de ${MAX_INGREDIENTS} ingrédients`,
+    message: MAX_INGREDIENTS_MESSAGE,
   })
   @ValidateNested({ each: true })
   @Type(() => ConfirmImportIngredientDto)
